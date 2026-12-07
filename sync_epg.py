@@ -7,10 +7,11 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 
-# EPG წყაროები (შეგიძლია დაამატო ან შეცვალო სურვილისამებრ)
+# EPG წყაროები პრიორიტეტის მიხედვით (ქართული -> epg.team -> iptvx.one fallback ყველა ძველი/ახალი tvg-id-სთვის)
 EPG_SOURCES = [
     "http://only4.tv/epg/epg.xml",
-    "http://epg.team/3.1.xml.gz"
+    "http://epg.team/3.1.xml.gz",
+    "https://iptvx.one/epg/epg_lite.xml.gz"
 ]
 
 OUT_DIR = "epg_data"
@@ -69,6 +70,8 @@ def main():
 
     for src in EPG_SOURCES:
         print(f"Downloading {src} ...")
+        existing_cids = set(channels_programs.keys())
+        src_added = 0
         try:
             stream = download_stream(src)
             context = ET.iterparse(stream, events=("end",))
@@ -89,21 +92,25 @@ def main():
 
                 elif tag == "programme":
                     cid = (elem.attrib.get("channel") or "").strip()
-                    start = parse_xmltv_time(elem.attrib.get("start", ""))
-                    stop = parse_xmltv_time(elem.attrib.get("stop", ""))
-
-                    if cid and start > 0 and stop > start and stop >= min_stop and start <= max_start:
-                        title = ""
-                        for t in elem.findall("title"):
-                            if t.text and t.text.strip():
-                                lang = (t.attrib.get("lang") or "").lower()
-                                if lang == "ka" or not title:
-                                    title = t.text.strip()
-                                    if lang == "ka":
-                                        break
-                        if title:
-                            channels_programs.setdefault(cid, []).append([start, stop, title])
+                    # უკვე უფრო მაღალი პრიორიტეტის წყაროდან ჩატვირთულ არხს აღარ ვამატებთ დუბლიკატებს
+                    if cid and cid not in existing_cids:
+                        start = parse_xmltv_time(elem.attrib.get("start", ""))
+                        stop = parse_xmltv_time(elem.attrib.get("stop", ""))
+                        if start > 0 and stop > start and stop >= min_stop and start <= max_start:
+                            title = ""
+                            for t in elem.findall("title"):
+                                if t.text and t.text.strip():
+                                    lang = (t.attrib.get("lang") or "").lower()
+                                    if lang == "ka" or not title:
+                                        title = t.text.strip()
+                                        if lang == "ka":
+                                            break
+                            if title:
+                                if cid not in channels_programs:
+                                    src_added += 1
+                                channels_programs.setdefault(cid, []).append([start, stop, title])
                     elem.clear()
+            print(f"  -> +{src_added} channels from {src}")
         except Exception as e:
             print(f"Error processing {src}: {e}")
 
@@ -139,13 +146,11 @@ def main():
             f.write(payload)
         written += 1
 
-        # ასევე ვინახავთ lowercase ვერსიას თუ განსხვავდება
         low_safe = sanitize_filename(cid.lower())
         if low_safe and low_safe != safe_id:
             with open(os.path.join(OUT_DIR, low_safe + ".json"), "w", encoding="utf-8") as f:
                 f.write(payload)
 
-        # ყველა display-name და cid ალიასის ჩაწერა _aliases.json-ში (drm-play-ს მსგავსი 100%-იანი დამთხვევისთვის)
         for raw_alias in channel_aliases.get(cid, {cid}):
             norm_k = normalize_alias_key(raw_alias)
             if norm_k and norm_k not in alias_index:
