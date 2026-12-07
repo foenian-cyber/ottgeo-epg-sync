@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import gzip
 import time
@@ -35,13 +36,23 @@ def parse_xmltv_time(ts_str: str) -> int:
 
 
 def sanitize_filename(ch_id: str) -> str:
-    safe = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in ch_id.strip())
+    safe = "".join(c if (c.isascii() and (c.isalnum() or c in "-_.")) else "_" for c in ch_id.strip())
     return safe[:120]
+
+
+def normalize_alias_key(name: str) -> str:
+    if not name:
+        return ""
+    s = name.strip().lower()
+    s = re.sub(r"^[a-z]{2,3}\s*:\s*", "", s)
+    s = re.sub(r"\b(fhd|uhd|4k|hd|sd|orig|hevc|50fps|60fps)\b", "", s)
+    s = re.sub(r"[\s\-_!.,:+()]+", "", s)
+    return s.strip()
 
 
 def download_stream(url: str):
     req = urllib.request.Request(url, headers={"User-Agent": "OTT-Play/1.0"})
-    resp = urllib.request.urlopen(req, timeout=45)
+    resp = urllib.request.urlopen(req, timeout=60)
     if url.lower().endswith(".gz"):
         return gzip.GzipFile(fileobj=resp)
     return resp
@@ -66,13 +77,14 @@ def main():
                 if tag == "channel":
                     cid = (elem.attrib.get("id") or "").strip()
                     if cid:
-                        aliases = {cid, cid.lower()}
+                        aliases = channel_aliases.setdefault(cid, set())
+                        aliases.add(cid)
+                        aliases.add(cid.lower())
                         for dn in elem.findall("display-name"):
                             if dn.text and dn.text.strip():
                                 name_clean = dn.text.strip()
                                 aliases.add(name_clean)
                                 aliases.add(name_clean.lower())
-                        channel_aliases[cid] = aliases
                     elem.clear()
 
                 elif tag == "programme":
@@ -104,11 +116,12 @@ def main():
                 pass
 
     written = 0
+    alias_index = {}
+
     for cid, progs in channels_programs.items():
         if not progs:
             continue
         progs.sort(key=lambda x: x[0])
-        # დუბლიკატების მოშორება
         deduped = []
         last_start = -1
         for p in progs:
@@ -116,7 +129,10 @@ def main():
                 deduped.append(p)
                 last_start = p[0]
 
-        fname = sanitize_filename(cid) + ".json"
+        safe_id = sanitize_filename(cid)
+        if not safe_id:
+            continue
+        fname = safe_id + ".json"
         out_path = os.path.join(OUT_DIR, fname)
         payload = json.dumps(deduped, ensure_ascii=False, separators=(",", ":"))
         with open(out_path, "w", encoding="utf-8") as f:
@@ -124,12 +140,22 @@ def main():
         written += 1
 
         # ასევე ვინახავთ lowercase ვერსიას თუ განსხვავდება
-        low_fname = sanitize_filename(cid.lower()) + ".json"
-        if low_fname != fname:
-            with open(os.path.join(OUT_DIR, low_fname), "w", encoding="utf-8") as f:
+        low_safe = sanitize_filename(cid.lower())
+        if low_safe and low_safe != safe_id:
+            with open(os.path.join(OUT_DIR, low_safe + ".json"), "w", encoding="utf-8") as f:
                 f.write(payload)
 
-    print(f"Done! Written {written} channel JSON files into {OUT_DIR}/ (0 KV writes used).")
+        # ყველა display-name და cid ალიასის ჩაწერა _aliases.json-ში (drm-play-ს მსგავსი 100%-იანი დამთხვევისთვის)
+        for raw_alias in channel_aliases.get(cid, {cid}):
+            norm_k = normalize_alias_key(raw_alias)
+            if norm_k and norm_k not in alias_index:
+                alias_index[norm_k] = safe_id
+
+    alias_path = os.path.join(OUT_DIR, "_aliases.json")
+    with open(alias_path, "w", encoding="utf-8") as f:
+        json.dump(alias_index, f, ensure_ascii=False, separators=(",", ":"))
+
+    print(f"Done! Written {written} channel JSON files + {len(alias_index)} display-name aliases into {OUT_DIR}/.")
 
 
 if __name__ == "__main__":
