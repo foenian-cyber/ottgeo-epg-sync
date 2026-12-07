@@ -35,8 +35,8 @@ OUT_DIR = "epg_data"
 KEEP_PAST_DAYS = 4
 KEEP_FUTURE_DAYS = 3
 GRID_PAST_SEC = 7200       # 2 საათი უკან (მიმდინარე გრძელი ფილმი/მატჩი)
-GRID_FUTURE_SEC = 64800    # 18 საათი წინ (მიმდინარე + შემდეგი 10+ გადაცემა)
-GRID_MAX_PER_CH = 12
+GRID_FUTURE_SEC = 64800    # 18 საათი წინ (მიმდინარე + მომდევნო გადაცემები)
+GRID_MAX_PER_CH = 8        # კომპაქტური ზომა სწრაფი პარსინგისთვის Smart TV-ზე
 MIN_CHANNELS_SAFETY = 50   # დაცვა: თუ ყველა წყარო დროებით გათიშულია, ძველი ბაზა არ წაიშლება
 
 CYR_TO_LAT = {
@@ -73,7 +73,7 @@ def sanitize_filename(ch_id: str) -> str:
 def normalize_alias_key(name: str) -> str:
     if not name:
         return ""
-    s = name.strip().lower()
+    s = re.sub(r"^epg_ch:", "", name.strip(), flags=re.IGNORECASE).lower()
     s = re.sub(r"^[a-z]{2,3}\s*:\s*", "", s)
     s = re.sub(r"\b(fhd|uhd|4k|hd|sd|orig|hevc|50fps|60fps)\b", "", s)
     s = re.sub(r"[\s\-_!.,:+()]+", "", s)
@@ -103,10 +103,13 @@ def download_stream(url: str):
     return resp
 
 
-def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, min_stop: int, max_start: int) -> int:
+def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live_covered_cids: set, now_utc: int, min_stop: int, max_start: int) -> int:
     print(f"Downloading {url} ...")
-    existing_cids = set(channels_programs.keys())
-    src_added = 0
+    # ვბლოკავთ მხოლოდ იმ არხებს, რომლებსაც წინა წყაროდან უკვე აქვთ მიმდინარე/მომდევნო (ცოცხალი) გადაცემები!
+    # თუ წინა წყაროს მხოლოდ გუშინდელი (ვადაგასული) არქივი ჰქონდა (მაგ. ორშაბათ დილით),
+    # მომდევნო წყაროს უფლება აქვს შეავსოს დღევანდელი ცოცხალი პროგრამები.
+    locked_cids = set(live_covered_cids)
+    src_added_or_refreshed = set()
     stream = download_stream(url)
     context = ET.iterparse(stream, events=("end",))
     for event, elem in context:
@@ -126,7 +129,7 @@ def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, min_
 
         elif tag == "programme":
             cid = (elem.attrib.get("channel") or "").strip()
-            if cid and cid not in existing_cids:
+            if cid and cid not in locked_cids:
                 start = parse_xmltv_time(elem.attrib.get("start", ""))
                 stop = parse_xmltv_time(elem.attrib.get("stop", ""))
                 if start > 0 and stop > start and stop >= min_stop and start <= max_start:
@@ -139,12 +142,13 @@ def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, min_
                                 if lang == "ka":
                                     break
                     if title:
-                        if cid not in channels_programs:
-                            src_added += 1
                         channels_programs.setdefault(cid, []).append([start, stop, title])
+                        src_added_or_refreshed.add(cid)
+                        if stop > now_utc:
+                            live_covered_cids.add(cid)
             elem.clear()
-    print(f"  -> +{src_added} channels from {url}")
-    return src_added
+    print(f"  -> +{len(src_added_or_refreshed)} channels updated from {url} (total live-covered: {len(live_covered_cids)})")
+    return len(src_added_or_refreshed)
 
 
 def main():
@@ -157,12 +161,13 @@ def main():
 
     channels_programs = {}
     channel_aliases = {}
+    live_covered_cids = set()
 
     for group in EPG_SOURCE_GROUPS:
         group_ok = False
         for src in group:
             try:
-                added = ingest_source(src, channels_programs, channel_aliases, min_stop, max_start)
+                added = ingest_source(src, channels_programs, channel_aliases, live_covered_cids, now_utc, min_stop, max_start)
                 if added > 0:
                     group_ok = True
                     break
@@ -187,6 +192,7 @@ def main():
     written = 0
     alias_index = {}
     now_grid = {}
+    alias_pending = []
 
     for cid, progs in channels_programs.items():
         if not progs:
@@ -221,14 +227,17 @@ def main():
         if g_slice:
             now_grid[safe_id] = g_slice
 
-        # 3. ალიასების ინდექსი (ID + display-name + კირილიცა->ლათინური ტრანსლიტერაცია)
+        alias_pending.append((cid, safe_id, bool(g_slice)))
+
+    # 3. ალიასების ინდექსი — ყოველთვის უპირატესობა ენიჭება იმ safe_id-ს, რომელსაც ცოცხალი პროგრამები აქვს now_grid-ში!
+    for cid, safe_id, has_live in alias_pending:
         for raw_alias in channel_aliases.get(cid, {cid}):
-            norm_k = normalize_alias_key(raw_alias)
-            if norm_k and norm_k not in alias_index:
-                alias_index[norm_k] = safe_id
-            lat_k = normalize_alias_key(translit_cyr_to_lat(raw_alias))
-            if lat_k and lat_k not in alias_index:
-                alias_index[lat_k] = safe_id
+            for cand_k in (normalize_alias_key(raw_alias), normalize_alias_key(translit_cyr_to_lat(raw_alias))):
+                if not cand_k:
+                    continue
+                prev = alias_index.get(cand_k)
+                if not prev or (has_live and prev not in now_grid):
+                    alias_index[cand_k] = safe_id
 
     # _aliases.json (მსუბუქი ცალკე ინდექსი)
     with open(os.path.join(OUT_DIR, "_aliases.json"), "w", encoding="utf-8") as f:
