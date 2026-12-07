@@ -17,10 +17,19 @@ EPG_SOURCE_GROUPS = [
         "http://only4.tv/epg/epg.xml",
         "http://1lot.tv/epg/epg.xml",
     ],
-    # 2) TV.Team (სპორტი / კინო / საერთაშორისო — Televizo-ს აქტიური tvteam.3.1.xml + fallback)
+    # 2) TV.Team (Televizo-ს აქტიური tvteam.3.1.xml + fallback)
     [
         "http://epg.team/tvteam.3.1.xml",
         "http://epg.team/3.1.xml.gz",
+    ],
+    # 3) Gabbarit (ავსებს დაკარგულ სპორტულ/რუსულ არხებს: Okko, Матч!, Megogo)
+    [
+        "http://gabbarit.drm-play.com/epg_14.xml.gz",
+        "http://gabbarit.epg.one/epg_1.xml.gz",
+    ],
+    # 4) IPTVX.one სრული (ავსებს დარჩენილ match-football1..3, okko-sport, megogo-sport, viju ID-ებს)
+    [
+        "https://iptvx.one/epg/epg.xml.gz",
     ],
 ]
 
