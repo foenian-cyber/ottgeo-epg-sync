@@ -11,23 +11,16 @@ from datetime import datetime, timezone, timedelta
 # თითოეულ ჯგუფში თუ პირველი ლინკი გაითიშება ან ცარიელია (მაგ. ორშაბათის განახლებისას),
 # სკრიპტი ავტომატურად გადადის იმავე ჯგუფის სარეზერვო სარკეზე.
 EPG_SOURCE_GROUPS = [
-    # 1) Only4tv (ქართული არხები) + ოფიციალური სარკე 1lot.tv
+    # 1) Only4tv / 1lot.tv (ქართული არხები — Televizo-ს აქტიური HTTPS წყარო + სარკეები)
     [
+        "https://1lot.tv/epg/epg.xml",
         "http://only4.tv/epg/epg.xml",
         "http://1lot.tv/epg/epg.xml",
     ],
-    # 2) TV.Team (სპორტი / კინო / საერთაშორისო)
+    # 2) TV.Team (სპორტი / კინო / საერთაშორისო — Televizo-ს აქტიური tvteam.3.1.xml + fallback)
     [
+        "http://epg.team/tvteam.3.1.xml",
         "http://epg.team/3.1.xml.gz",
-    ],
-    # 3) Gabbarit (Only4tv FAQ-ის ალტერნატიული წყარო) + სარეზერვო ლინკი
-    [
-        "http://gabbarit.drm-play.com/epg_14.xml.gz",
-        "http://gabbarit.epg.one/epg_1.xml.gz",
-    ],
-    # 4) IPTVX.one სრული (ყველა Viasat/Viju/TV1000/Match/Okko/Kino/STS ძველი და ახალი tvg-id)
-    [
-        "https://iptvx.one/epg/epg.xml.gz",
     ],
 ]
 
