@@ -102,13 +102,46 @@ def download_stream(url: str):
     is_gz = url.lower().endswith(".gz") or (resp.headers.get("Content-Encoding") or "").lower() == "gzip"
     if is_gz:
         return gzip.GzipFile(fileobj=resp), resp
-    return resp, None
+    return resp, resp
+
+
+def dedupe_and_normalize_programmes(progs: list) -> list:
+    """Sort by start time and guarantee non-overlapping, monotonic intervals for O(log N) client binary search."""
+    if not progs:
+        return []
+    progs.sort(key=lambda x: (x[0], -x[1]))
+    deduped = []
+    for p in progs:
+        st, en, ti = p[0], p[1], p[2]
+        if st <= 0 or en <= st or not ti:
+            continue
+        if not deduped:
+            deduped.append([st, en, ti])
+            continue
+        prev = deduped[-1]
+        if st == prev[0]:
+            continue
+        if st < prev[1]:
+            # If completely enclosed inside previous programme, skip duplicate/stale overlap
+            if en <= prev[1]:
+                continue
+            # Otherwise trim previous programme's stop time to keep strict non-overlapping order
+            prev[1] = st
+            if prev[1] <= prev[0]:
+                deduped.pop()
+        deduped.append([st, en, ti])
+    return deduped
 
 
 def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live_covered_cids: set, now_utc: int, min_stop: int, max_start: int) -> int:
     print(f"Downloading {url} ...")
+    # ვბლოკავთ მხოლოდ იმ არხებს, რომლებსაც წინა წყაროდან უკვე აქვთ მიმდინარე/მომდევნო (ცოცხალი) გადაცემები!
+    # ყველა ჩანაწერი ჯერ დროებით ბუფერში იკრიბება და მთავარ ბაზაში ემატება მხოლოდ XML-ის სრული, უშეცდომო წაკითხვის შემდეგ.
     locked_cids = set(live_covered_cids)
-    src_added_or_refreshed = set()
+    src_programs = {}
+    src_aliases = {}
+    src_live = set()
+
     stream, raw_resp = download_stream(url)
     try:
         context = ET.iterparse(stream, events=("end",))
@@ -117,12 +150,12 @@ def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live
             if tag == "channel":
                 cid = (elem.attrib.get("id") or "").strip()
                 if cid:
-                    aliases = channel_aliases.setdefault(cid, set())
+                    aliases = src_aliases.setdefault(cid, set())
                     aliases.add(cid)
                     aliases.add(cid.lower())
-                    for dn in elem.findall("display-name"):
-                        if dn.text and dn.text.strip():
-                            name_clean = dn.text.strip()
+                    for child in elem:
+                        if child.tag.split("}")[-1] == "display-name" and child.text and child.text.strip():
+                            name_clean = child.text.strip()
                             aliases.add(name_clean)
                             aliases.add(name_clean.lower())
                 elem.clear()
@@ -134,31 +167,38 @@ def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live
                     stop = parse_xmltv_time(elem.attrib.get("stop", ""))
                     if start > 0 and stop > start and stop >= min_stop and start <= max_start:
                         title = ""
-                        for t in elem.findall("title"):
-                            if t.text and t.text.strip():
-                                lang = (t.attrib.get("lang") or "").lower()
+                        for child in elem:
+                            if child.tag.split("}")[-1] == "title" and child.text and child.text.strip():
+                                lang = (child.attrib.get("lang") or "").lower()
                                 if lang == "ka" or not title:
-                                    title = t.text.strip()
+                                    title = child.text.strip()
                                     if lang == "ka":
                                         break
                         if title:
-                            channels_programs.setdefault(cid, []).append([start, stop, title])
-                            src_added_or_refreshed.add(cid)
+                            src_programs.setdefault(cid, []).append([start, stop, title])
                             if stop > now_utc:
-                                live_covered_cids.add(cid)
+                                src_live.add(cid)
                 elem.clear()
     finally:
         try:
-            stream.close()
+            if stream is not raw_resp:
+                stream.close()
         except Exception:
             pass
-        if raw_resp is not None:
-            try:
-                raw_resp.close()
-            except Exception:
-                pass
-    print(f"  -> +{len(src_added_or_refreshed)} channels updated from {url} (total live-covered: {len(live_covered_cids)})")
-    return len(src_added_or_refreshed)
+        try:
+            raw_resp.close()
+        except Exception:
+            pass
+
+    # Commit atomically only after full XML parse succeeded
+    for cid, alias_set in src_aliases.items():
+        channel_aliases.setdefault(cid, set()).update(alias_set)
+    for cid, plist in src_programs.items():
+        channels_programs.setdefault(cid, []).extend(plist)
+    live_covered_cids.update(src_live)
+
+    print(f"  -> +{len(src_programs)} channels updated from {url} (total live-covered: {len(live_covered_cids)})")
+    return len(src_programs)
 
 
 def main():
@@ -191,7 +231,41 @@ def main():
         print(f"Safety guard triggered: only {len(channels_programs)} channels fetched (< {MIN_CHANNELS_SAFETY}). Keeping existing {OUT_DIR} intact.")
         return
 
-    # ძველი ფაილების გასუფთავება
+    # წინასწარ ვამზადებთ სრულ მონაცემებს მეხსიერებაში, რომ ცარიელი live grid-ის შემთხვევაში ძველი ბაზა არ წაიშალოს
+    prepared_files = {}
+    now_grid = {}
+    alias_pending = []
+
+    for cid, progs in channels_programs.items():
+        deduped = dedupe_and_normalize_programmes(progs)
+        if not deduped:
+            continue
+
+        safe_id = sanitize_filename(cid)
+        if not safe_id:
+            continue
+
+        payload = json.dumps(deduped, ensure_ascii=False, separators=(",", ":"))
+        prepared_files[safe_id + ".json"] = payload
+
+        low_safe = sanitize_filename(cid.lower())
+        if low_safe and low_safe != safe_id and (low_safe + ".json") not in prepared_files:
+            prepared_files[low_safe + ".json"] = payload
+
+        # 2. კომპაქტური 24-საათიანი სლოტი _now_grid.json-ისთვის (1 მოთხოვნა მთელი ფლეილისტისთვის!)
+        g_slice = [p for p in deduped if p[1] >= grid_min_stop and p[0] <= grid_max_start][:GRID_MAX_PER_CH]
+        if g_slice:
+            now_grid[safe_id] = g_slice
+            if low_safe and low_safe != safe_id and low_safe not in now_grid:
+                now_grid[low_safe] = g_slice
+
+        alias_pending.append((cid, safe_id, bool(g_slice)))
+
+    if len(now_grid) < MIN_CHANNELS_SAFETY:
+        print(f"Safety guard triggered: only {len(now_grid)} live grid channels (< {MIN_CHANNELS_SAFETY}). Keeping existing {OUT_DIR} intact.")
+        return
+
+    # ძველი ფაილების გასუფთავება მხოლოდ მას შემდეგ, რაც ორივე safety guard წარმატებით გავიარეთ
     for old_f in os.listdir(OUT_DIR):
         if old_f.endswith(".json"):
             try:
@@ -200,46 +274,13 @@ def main():
                 pass
 
     written = 0
-    alias_index = {}
-    now_grid = {}
-    alias_pending = []
-
-    for cid, progs in channels_programs.items():
-        if not progs:
-            continue
-        progs.sort(key=lambda x: x[0])
-        deduped = []
-        last_start = -1
-        for p in progs:
-            if p[0] != last_start:
-                deduped.append(p)
-                last_start = p[0]
-
-        safe_id = sanitize_filename(cid)
-        if not safe_id:
-            continue
-
-        # 1. ინდივიდუალური 4-დღიანი არქივის ფაილი (მხოლოდ არქივის გახსნისას იტვირთება)
-        fname = safe_id + ".json"
-        out_path = os.path.join(OUT_DIR, fname)
-        payload = json.dumps(deduped, ensure_ascii=False, separators=(",", ":"))
-        with open(out_path, "w", encoding="utf-8") as f:
+    for fname, payload in prepared_files.items():
+        with open(os.path.join(OUT_DIR, fname), "w", encoding="utf-8") as f:
             f.write(payload)
         written += 1
 
-        low_safe = sanitize_filename(cid.lower())
-        if low_safe and low_safe != safe_id:
-            with open(os.path.join(OUT_DIR, low_safe + ".json"), "w", encoding="utf-8") as f:
-                f.write(payload)
-
-        # 2. კომპაქტური 24-საათიანი სლოტი _now_grid.json-ისთვის (1 მოთხოვნა მთელი ფლეილისტისთვის!)
-        g_slice = [p for p in deduped if p[1] >= grid_min_stop and p[0] <= grid_max_start][:GRID_MAX_PER_CH]
-        if g_slice:
-            now_grid[safe_id] = g_slice
-
-        alias_pending.append((cid, safe_id, bool(g_slice)))
-
     # 3. ალიასების ინდექსი — ყოველთვის უპირატესობა ენიჭება იმ safe_id-ს, რომელსაც ცოცხალი პროგრამები აქვს now_grid-ში!
+    alias_index = {}
     for cid, safe_id, has_live in alias_pending:
         for raw_alias in channel_aliases.get(cid, {cid}):
             for cand_k in (normalize_alias_key(raw_alias), normalize_alias_key(translit_cyr_to_lat(raw_alias))):
