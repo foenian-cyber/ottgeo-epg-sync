@@ -37,8 +37,8 @@ OUT_DIR = "epg_data"
 KEEP_PAST_DAYS = 4
 KEEP_FUTURE_DAYS = 3
 GRID_PAST_SEC = 7200       # 2 საათი უკან (მიმდინარე გრძელი ფილმი/მატჩი)
-GRID_FUTURE_SEC = 86400    # 18 საათი წინ (მიმდინარე + მომდევნო გადაცემები)
-GRID_MAX_PER_CH = 28        # კომპაქტური ზომა სწრაფი პარსინგისთვის Smart TV-ზე
+GRID_FUTURE_SEC = 86400    # 24 საათი წინ (მიმდინარე + მომდევნო გადაცემები)
+GRID_MAX_PER_CH = 28       # კომპაქტური ზომა სწრაფი პარსინგისთვის Smart TV-ზე
 MIN_CHANNELS_SAFETY = 50   # დაცვა: თუ ყველა წყარო დროებით გათიშულია, ძველი ბაზა არ წაიშლება
 
 CYR_TO_LAT = {
@@ -101,54 +101,62 @@ def download_stream(url: str):
     resp = urllib.request.urlopen(req, timeout=75)
     is_gz = url.lower().endswith(".gz") or (resp.headers.get("Content-Encoding") or "").lower() == "gzip"
     if is_gz:
-        return gzip.GzipFile(fileobj=resp)
-    return resp
+        return gzip.GzipFile(fileobj=resp), resp
+    return resp, None
 
 
 def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live_covered_cids: set, now_utc: int, min_stop: int, max_start: int) -> int:
     print(f"Downloading {url} ...")
-    # ვბლოკავთ მხოლოდ იმ არხებს, რომლებსაც წინა წყაროდან უკვე აქვთ მიმდინარე/მომდევნო (ცოცხალი) გადაცემები!
-    # თუ წინა წყაროს მხოლოდ გუშინდელი (ვადაგასული) არქივი ჰქონდა (მაგ. ორშაბათ დილით),
-    # მომდევნო წყაროს უფლება აქვს შეავსოს დღევანდელი ცოცხალი პროგრამები.
     locked_cids = set(live_covered_cids)
     src_added_or_refreshed = set()
-    stream = download_stream(url)
-    context = ET.iterparse(stream, events=("end",))
-    for event, elem in context:
-        tag = elem.tag.split("}")[-1]
-        if tag == "channel":
-            cid = (elem.attrib.get("id") or "").strip()
-            if cid:
-                aliases = channel_aliases.setdefault(cid, set())
-                aliases.add(cid)
-                aliases.add(cid.lower())
-                for dn in elem.findall("display-name"):
-                    if dn.text and dn.text.strip():
-                        name_clean = dn.text.strip()
-                        aliases.add(name_clean)
-                        aliases.add(name_clean.lower())
-            elem.clear()
+    stream, raw_resp = download_stream(url)
+    try:
+        context = ET.iterparse(stream, events=("end",))
+        for event, elem in context:
+            tag = elem.tag.split("}")[-1]
+            if tag == "channel":
+                cid = (elem.attrib.get("id") or "").strip()
+                if cid:
+                    aliases = channel_aliases.setdefault(cid, set())
+                    aliases.add(cid)
+                    aliases.add(cid.lower())
+                    for dn in elem.findall("display-name"):
+                        if dn.text and dn.text.strip():
+                            name_clean = dn.text.strip()
+                            aliases.add(name_clean)
+                            aliases.add(name_clean.lower())
+                elem.clear()
 
-        elif tag == "programme":
-            cid = (elem.attrib.get("channel") or "").strip()
-            if cid and cid not in locked_cids:
-                start = parse_xmltv_time(elem.attrib.get("start", ""))
-                stop = parse_xmltv_time(elem.attrib.get("stop", ""))
-                if start > 0 and stop > start and stop >= min_stop and start <= max_start:
-                    title = ""
-                    for t in elem.findall("title"):
-                        if t.text and t.text.strip():
-                            lang = (t.attrib.get("lang") or "").lower()
-                            if lang == "ka" or not title:
-                                title = t.text.strip()
-                                if lang == "ka":
-                                    break
-                    if title:
-                        channels_programs.setdefault(cid, []).append([start, stop, title])
-                        src_added_or_refreshed.add(cid)
-                        if stop > now_utc:
-                            live_covered_cids.add(cid)
-            elem.clear()
+            elif tag == "programme":
+                cid = (elem.attrib.get("channel") or "").strip()
+                if cid and cid not in locked_cids:
+                    start = parse_xmltv_time(elem.attrib.get("start", ""))
+                    stop = parse_xmltv_time(elem.attrib.get("stop", ""))
+                    if start > 0 and stop > start and stop >= min_stop and start <= max_start:
+                        title = ""
+                        for t in elem.findall("title"):
+                            if t.text and t.text.strip():
+                                lang = (t.attrib.get("lang") or "").lower()
+                                if lang == "ka" or not title:
+                                    title = t.text.strip()
+                                    if lang == "ka":
+                                        break
+                        if title:
+                            channels_programs.setdefault(cid, []).append([start, stop, title])
+                            src_added_or_refreshed.add(cid)
+                            if stop > now_utc:
+                                live_covered_cids.add(cid)
+                elem.clear()
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+        if raw_resp is not None:
+            try:
+                raw_resp.close()
+            except Exception:
+                pass
     print(f"  -> +{len(src_added_or_refreshed)} channels updated from {url} (total live-covered: {len(live_covered_cids)})")
     return len(src_added_or_refreshed)
 
@@ -224,7 +232,7 @@ def main():
             with open(os.path.join(OUT_DIR, low_safe + ".json"), "w", encoding="utf-8") as f:
                 f.write(payload)
 
-        # 2. კომპაქტური 18-საათიანი სლოტი _now_grid.json-ისთვის (1 მოთხოვნა მთელი ფლეილისტისთვის!)
+        # 2. კომპაქტური 24-საათიანი სლოტი _now_grid.json-ისთვის (1 მოთხოვნა მთელი ფლეილისტისთვის!)
         g_slice = [p for p in deduped if p[1] >= grid_min_stop and p[0] <= grid_max_start][:GRID_MAX_PER_CH]
         if g_slice:
             now_grid[safe_id] = g_slice
