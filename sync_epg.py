@@ -7,16 +7,30 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 
-# EPG წყაროები პრიორიტეტის მიხედვით (ქართული -> epg.team -> iptvx.one fallback ყველა ძველი/ახალი tvg-id-სთვის)
+# EPG წყაროები პრიორიტეტის მიხედვით:
+# 1) only4.tv (ქართული არხები)
+# 2) epg.team (TV.Team სპორტი/კინო/საერთაშორისო)
+# 3) iptvx.one სრული (ყველა Viasat/Viju/TV1000/Match/Okko/Kino/STS ძველი და ახალი tvg-id)
 EPG_SOURCES = [
     "http://only4.tv/epg/epg.xml",
     "http://epg.team/3.1.xml.gz",
-    "https://iptvx.one/epg/epg_lite.xml.gz"
+    "https://iptvx.one/epg/epg.xml.gz"
 ]
 
 OUT_DIR = "epg_data"
 KEEP_PAST_DAYS = 4
 KEEP_FUTURE_DAYS = 3
+GRID_PAST_SEC = 7200       # 2 საათი უკან (მიმდინარე გრძელი ფილმი/მატჩი)
+GRID_FUTURE_SEC = 64800    # 18 საათი წინ (მიმდინარე + შემდეგი 10+ გადაცემა)
+GRID_MAX_PER_CH = 12
+
+CYR_TO_LAT = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya"
+}
 
 
 def parse_xmltv_time(ts_str: str) -> int:
@@ -51,9 +65,23 @@ def normalize_alias_key(name: str) -> str:
     return s.strip()
 
 
+def translit_cyr_to_lat(text: str) -> str:
+    if not text:
+        return ""
+    out = []
+    has_cyr = False
+    for ch in text.lower():
+        if ch in CYR_TO_LAT:
+            has_cyr = True
+            out.append(CYR_TO_LAT[ch])
+        else:
+            out.append(ch)
+    return "".join(out) if has_cyr else ""
+
+
 def download_stream(url: str):
     req = urllib.request.Request(url, headers={"User-Agent": "OTT-Play/1.0"})
-    resp = urllib.request.urlopen(req, timeout=60)
+    resp = urllib.request.urlopen(req, timeout=75)
     if url.lower().endswith(".gz"):
         return gzip.GzipFile(fileobj=resp)
     return resp
@@ -64,6 +92,8 @@ def main():
     now_utc = int(time.time())
     min_stop = now_utc - KEEP_PAST_DAYS * 86400
     max_start = now_utc + KEEP_FUTURE_DAYS * 86400
+    grid_min_stop = now_utc - GRID_PAST_SEC
+    grid_max_start = now_utc + GRID_FUTURE_SEC
 
     channels_programs = {}
     channel_aliases = {}
@@ -92,7 +122,6 @@ def main():
 
                 elif tag == "programme":
                     cid = (elem.attrib.get("channel") or "").strip()
-                    # უკვე უფრო მაღალი პრიორიტეტის წყაროდან ჩატვირთულ არხს აღარ ვამატებთ დუბლიკატებს
                     if cid and cid not in existing_cids:
                         start = parse_xmltv_time(elem.attrib.get("start", ""))
                         stop = parse_xmltv_time(elem.attrib.get("stop", ""))
@@ -124,6 +153,7 @@ def main():
 
     written = 0
     alias_index = {}
+    now_grid = {}
 
     for cid, progs in channels_programs.items():
         if not progs:
@@ -139,6 +169,8 @@ def main():
         safe_id = sanitize_filename(cid)
         if not safe_id:
             continue
+
+        # 1. ინდივიდუალური 4-დღიანი არქივის ფაილი (მხოლოდ არქივის გახსნისას იტვირთება)
         fname = safe_id + ".json"
         out_path = os.path.join(OUT_DIR, fname)
         payload = json.dumps(deduped, ensure_ascii=False, separators=(",", ":"))
@@ -151,16 +183,32 @@ def main():
             with open(os.path.join(OUT_DIR, low_safe + ".json"), "w", encoding="utf-8") as f:
                 f.write(payload)
 
+        # 2. კომპაქტური 18-საათიანი სლოტი _now_grid.json-ისთვის (1 მოთხოვნა მთელი ფლეილისტისთვის!)
+        g_slice = [p for p in deduped if p[1] >= grid_min_stop and p[0] <= grid_max_start][:GRID_MAX_PER_CH]
+        if g_slice:
+            now_grid[safe_id] = g_slice
+
+        # 3. ალიასების ინდექსი (ID + display-name + კირილიცა->ლათინური ტრანსლიტერაცია)
         for raw_alias in channel_aliases.get(cid, {cid}):
             norm_k = normalize_alias_key(raw_alias)
             if norm_k and norm_k not in alias_index:
                 alias_index[norm_k] = safe_id
+            lat_k = normalize_alias_key(translit_cyr_to_lat(raw_alias))
+            if lat_k and lat_k not in alias_index:
+                alias_index[lat_k] = safe_id
 
-    alias_path = os.path.join(OUT_DIR, "_aliases.json")
-    with open(alias_path, "w", encoding="utf-8") as f:
+    # _aliases.json (მსუბუქი ცალკე ინდექსი)
+    with open(os.path.join(OUT_DIR, "_aliases.json"), "w", encoding="utf-8") as f:
         json.dump(alias_index, f, ensure_ascii=False, separators=(",", ":"))
 
-    print(f"Done! Written {written} channel JSON files + {len(alias_index)} display-name aliases into {OUT_DIR}/.")
+    # _now_grid.json (ერთიანი სწრაფი EPG + ალიასები jsDelivr CDN-ისთვის)
+    grid_obj = {"ts": now_utc, "a": alias_index, "g": now_grid}
+    grid_path = os.path.join(OUT_DIR, "_now_grid.json")
+    with open(grid_path, "w", encoding="utf-8") as f:
+        json.dump(grid_obj, f, ensure_ascii=False, separators=(",", ":"))
+
+    grid_kb = os.path.getsize(grid_path) / 1024.0
+    print(f"Done! {written} archive JSONs, {len(now_grid)} live grid channels, {len(alias_index)} aliases (_now_grid.json = {grid_kb:.1f} KB).")
 
 
 if __name__ == "__main__":
