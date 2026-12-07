@@ -82,6 +82,15 @@ def normalize_alias_key(name: str) -> str:
     return s.strip()
 
 
+def has_georgian_text(text: str) -> bool:
+    if not text:
+        return False
+    for ch in text:
+        if "\u10a0" <= ch <= "\u10ff":
+            return True
+    return False
+
+
 def translit_cyr_to_lat(text: str) -> str:
     if not text:
         return ""
@@ -169,10 +178,12 @@ def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live
                         title = ""
                         for child in elem:
                             if child.tag.split("}")[-1] == "title" and child.text and child.text.strip():
+                                cand_title = child.text.strip()
                                 lang = (child.attrib.get("lang") or "").lower()
-                                if lang == "ka" or not title:
-                                    title = child.text.strip()
-                                    if lang == "ka":
+                                is_ka = lang in ("ka", "ge", "geo", "kat") or has_georgian_text(cand_title)
+                                if is_ka or not title:
+                                    title = cand_title
+                                    if is_ka:
                                         break
                         if title:
                             src_programs.setdefault(cid, []).append([start, stop, title])
@@ -234,6 +245,7 @@ def main():
     # წინასწარ ვამზადებთ სრულ მონაცემებს მეხსიერებაში, რომ ცარიელი live grid-ის შემთხვევაში ძველი ბაზა არ წაიშალოს
     prepared_files = {}
     now_grid = {}
+    ka_grid_ids = set()
     alias_pending = []
 
     for cid, progs in channels_programs.items():
@@ -254,12 +266,17 @@ def main():
 
         # 2. კომპაქტური 24-საათიანი სლოტი _now_grid.json-ისთვის (1 მოთხოვნა მთელი ფლეილისტისთვის!)
         g_slice = [p for p in deduped if p[1] >= grid_min_stop and p[0] <= grid_max_start][:GRID_MAX_PER_CH]
+        has_ka = any(has_georgian_text(p[2]) for p in g_slice) if g_slice else False
         if g_slice:
             now_grid[safe_id] = g_slice
+            if has_ka:
+                ka_grid_ids.add(safe_id)
             if low_safe and low_safe != safe_id and low_safe not in now_grid:
                 now_grid[low_safe] = g_slice
+                if has_ka:
+                    ka_grid_ids.add(low_safe)
 
-        alias_pending.append((cid, safe_id, bool(g_slice)))
+        alias_pending.append((cid, safe_id, bool(g_slice), has_ka))
 
     if len(now_grid) < MIN_CHANNELS_SAFETY:
         print(f"Safety guard triggered: only {len(now_grid)} live grid channels (< {MIN_CHANNELS_SAFETY}). Keeping existing {OUT_DIR} intact.")
@@ -279,15 +296,19 @@ def main():
             f.write(payload)
         written += 1
 
-    # 3. ალიასების ინდექსი — ყოველთვის უპირატესობა ენიჭება იმ safe_id-ს, რომელსაც ცოცხალი პროგრამები აქვს now_grid-ში!
+    # 3. ალიასების ინდექსი — უპირატესობა ენიჭება ცოცხალ პროგრამებს და ქართულენოვან EPG-ს!
     alias_index = {}
-    for cid, safe_id, has_live in alias_pending:
+    for cid, safe_id, has_live, has_ka in alias_pending:
         for raw_alias in channel_aliases.get(cid, {cid}):
             for cand_k in (normalize_alias_key(raw_alias), normalize_alias_key(translit_cyr_to_lat(raw_alias))):
                 if not cand_k:
                     continue
                 prev = alias_index.get(cand_k)
-                if not prev or (has_live and prev not in now_grid):
+                if (
+                    not prev
+                    or (has_live and prev not in now_grid)
+                    or (has_live and has_ka and prev not in ka_grid_ids)
+                ):
                     alias_index[cand_k] = safe_id
 
     # _aliases.json (მსუბუქი ცალკე ინდექსი)
