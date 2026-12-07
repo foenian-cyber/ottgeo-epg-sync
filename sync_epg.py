@@ -7,14 +7,28 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 
-# EPG წყაროები პრიორიტეტის მიხედვით:
-# 1) only4.tv (ქართული არხები)
-# 2) epg.team (TV.Team სპორტი/კინო/საერთაშორისო)
-# 3) iptvx.one სრული (ყველა Viasat/Viju/TV1000/Match/Okko/Kino/STS ძველი და ახალი tvg-id)
-EPG_SOURCES = [
-    "http://only4.tv/epg/epg.xml",
-    "http://epg.team/3.1.xml.gz",
-    "https://iptvx.one/epg/epg.xml.gz"
+# EPG წყაროების ჯგუფები პრიორიტეტისა და სარეზერვო სარკეების (mirror) მიხედვით:
+# თითოეულ ჯგუფში თუ პირველი ლინკი გაითიშება ან ცარიელია (მაგ. ორშაბათის განახლებისას),
+# სკრიპტი ავტომატურად გადადის იმავე ჯგუფის სარეზერვო სარკეზე.
+EPG_SOURCE_GROUPS = [
+    # 1) Only4tv (ქართული არხები) + ოფიციალური სარკე 1lot.tv
+    [
+        "http://only4.tv/epg/epg.xml",
+        "http://1lot.tv/epg/epg.xml",
+    ],
+    # 2) TV.Team (სპორტი / კინო / საერთაშორისო)
+    [
+        "http://epg.team/3.1.xml.gz",
+    ],
+    # 3) Gabbarit (Only4tv FAQ-ის ალტერნატიული წყარო) + სარეზერვო ლინკი
+    [
+        "http://gabbarit.drm-play.com/epg_14.xml.gz",
+        "http://gabbarit.epg.one/epg_1.xml.gz",
+    ],
+    # 4) IPTVX.one სრული (ყველა Viasat/Viju/TV1000/Match/Okko/Kino/STS ძველი და ახალი tvg-id)
+    [
+        "https://iptvx.one/epg/epg.xml.gz",
+    ],
 ]
 
 OUT_DIR = "epg_data"
@@ -23,6 +37,7 @@ KEEP_FUTURE_DAYS = 3
 GRID_PAST_SEC = 7200       # 2 საათი უკან (მიმდინარე გრძელი ფილმი/მატჩი)
 GRID_FUTURE_SEC = 64800    # 18 საათი წინ (მიმდინარე + შემდეგი 10+ გადაცემა)
 GRID_MAX_PER_CH = 12
+MIN_CHANNELS_SAFETY = 50   # დაცვა: თუ ყველა წყარო დროებით გათიშულია, ძველი ბაზა არ წაიშლება
 
 CYR_TO_LAT = {
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
@@ -82,9 +97,54 @@ def translit_cyr_to_lat(text: str) -> str:
 def download_stream(url: str):
     req = urllib.request.Request(url, headers={"User-Agent": "OTT-Play/1.0"})
     resp = urllib.request.urlopen(req, timeout=75)
-    if url.lower().endswith(".gz"):
+    is_gz = url.lower().endswith(".gz") or (resp.headers.get("Content-Encoding") or "").lower() == "gzip"
+    if is_gz:
         return gzip.GzipFile(fileobj=resp)
     return resp
+
+
+def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, min_stop: int, max_start: int) -> int:
+    print(f"Downloading {url} ...")
+    existing_cids = set(channels_programs.keys())
+    src_added = 0
+    stream = download_stream(url)
+    context = ET.iterparse(stream, events=("end",))
+    for event, elem in context:
+        tag = elem.tag.split("}")[-1]
+        if tag == "channel":
+            cid = (elem.attrib.get("id") or "").strip()
+            if cid:
+                aliases = channel_aliases.setdefault(cid, set())
+                aliases.add(cid)
+                aliases.add(cid.lower())
+                for dn in elem.findall("display-name"):
+                    if dn.text and dn.text.strip():
+                        name_clean = dn.text.strip()
+                        aliases.add(name_clean)
+                        aliases.add(name_clean.lower())
+            elem.clear()
+
+        elif tag == "programme":
+            cid = (elem.attrib.get("channel") or "").strip()
+            if cid and cid not in existing_cids:
+                start = parse_xmltv_time(elem.attrib.get("start", ""))
+                stop = parse_xmltv_time(elem.attrib.get("stop", ""))
+                if start > 0 and stop > start and stop >= min_stop and start <= max_start:
+                    title = ""
+                    for t in elem.findall("title"):
+                        if t.text and t.text.strip():
+                            lang = (t.attrib.get("lang") or "").lower()
+                            if lang == "ka" or not title:
+                                title = t.text.strip()
+                                if lang == "ka":
+                                    break
+                    if title:
+                        if cid not in channels_programs:
+                            src_added += 1
+                        channels_programs.setdefault(cid, []).append([start, stop, title])
+            elem.clear()
+    print(f"  -> +{src_added} channels from {url}")
+    return src_added
 
 
 def main():
@@ -98,50 +158,23 @@ def main():
     channels_programs = {}
     channel_aliases = {}
 
-    for src in EPG_SOURCES:
-        print(f"Downloading {src} ...")
-        existing_cids = set(channels_programs.keys())
-        src_added = 0
-        try:
-            stream = download_stream(src)
-            context = ET.iterparse(stream, events=("end",))
-            for event, elem in context:
-                tag = elem.tag.split("}")[-1]
-                if tag == "channel":
-                    cid = (elem.attrib.get("id") or "").strip()
-                    if cid:
-                        aliases = channel_aliases.setdefault(cid, set())
-                        aliases.add(cid)
-                        aliases.add(cid.lower())
-                        for dn in elem.findall("display-name"):
-                            if dn.text and dn.text.strip():
-                                name_clean = dn.text.strip()
-                                aliases.add(name_clean)
-                                aliases.add(name_clean.lower())
-                    elem.clear()
+    for group in EPG_SOURCE_GROUPS:
+        group_ok = False
+        for src in group:
+            try:
+                added = ingest_source(src, channels_programs, channel_aliases, min_stop, max_start)
+                if added > 0:
+                    group_ok = True
+                    break
+                print(f"  -> 0 new channels from {src}, trying fallback mirror if available...")
+            except Exception as e:
+                print(f"Error processing {src}: {e}")
+        if not group_ok and len(group) > 1:
+            print(f"Warning: all mirrors in group failed or yielded 0 new channels: {group}")
 
-                elif tag == "programme":
-                    cid = (elem.attrib.get("channel") or "").strip()
-                    if cid and cid not in existing_cids:
-                        start = parse_xmltv_time(elem.attrib.get("start", ""))
-                        stop = parse_xmltv_time(elem.attrib.get("stop", ""))
-                        if start > 0 and stop > start and stop >= min_stop and start <= max_start:
-                            title = ""
-                            for t in elem.findall("title"):
-                                if t.text and t.text.strip():
-                                    lang = (t.attrib.get("lang") or "").lower()
-                                    if lang == "ka" or not title:
-                                        title = t.text.strip()
-                                        if lang == "ka":
-                                            break
-                            if title:
-                                if cid not in channels_programs:
-                                    src_added += 1
-                                channels_programs.setdefault(cid, []).append([start, stop, title])
-                    elem.clear()
-            print(f"  -> +{src_added} channels from {src}")
-        except Exception as e:
-            print(f"Error processing {src}: {e}")
+    if len(channels_programs) < MIN_CHANNELS_SAFETY:
+        print(f"Safety guard triggered: only {len(channels_programs)} channels fetched (< {MIN_CHANNELS_SAFETY}). Keeping existing {OUT_DIR} intact.")
+        return
 
     # ძველი ფაილების გასუფთავება
     for old_f in os.listdir(OUT_DIR):
