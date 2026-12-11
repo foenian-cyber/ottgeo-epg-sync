@@ -117,8 +117,30 @@ def download_stream(url: str):
 MAX_DESC_LEN = 2500
 
 
+JUNK_DESC_RE = re.compile(
+    r"(?:"
+    r"описание\s+отсутствует|нет\s+описания|без\s+описания|информация\s+отсутствует|анонс\s+отсутствует|"
+    r"no\s+description|description\s+(?:not\s+available|unavailable)|"
+    r"донат|gabbarit|юmoney|yoomoney|сбермир|сбербанк|webmoney|qiwi|"
+    r"поддержать\s+проект|помощь\s+проекту|кошел[её]к|реквизиты|"
+    r"epg\.one|epg\.it|teleguide|t\.me/|https?://|www\.|"
+    r"\b4100\s*\d{4}|\b2202\s*\d{4}|\b[ZRE]\d{11,13}\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_junk_desc(text: str) -> bool:
+    if not text:
+        return True
+    return bool(JUNK_DESC_RE.search(text))
+
+
 def clean_desc_text(text: str) -> str:
-    return re.sub(r"\s+", " ", (text or "")).strip()
+    s = re.sub(r"\s+", " ", (text or "")).strip()
+    if not s or is_junk_desc(s):
+        return ""
+    return s
 
 
 def normalize_prog_title(title: str) -> str:
