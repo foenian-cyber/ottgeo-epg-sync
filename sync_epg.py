@@ -114,21 +114,74 @@ def download_stream(url: str):
     return resp, resp
 
 
+MAX_DESC_LEN = 420
+
+
+def clean_desc_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "")).strip()
+
+
+def build_compact_desc(desc: str, year: str, cats: list, director: str, actors: list) -> str:
+    parts = []
+    meta = []
+    desc_clean = clean_desc_text(desc)
+    desc_low = desc_clean.lower()
+    if year and year not in desc_clean:
+        meta.append(year)
+    if cats:
+        uniq_cats = []
+        for c in cats:
+            c_clean = clean_desc_text(c)
+            if c_clean and c_clean.lower() not in [u.lower() for u in uniq_cats] and c_clean.lower() not in desc_low:
+                uniq_cats.append(c_clean)
+            if len(uniq_cats) >= 2:
+                break
+        if uniq_cats:
+            meta.append(", ".join(uniq_cats))
+    if meta:
+        parts.append(" • ".join(meta))
+    if desc_clean:
+        parts.append(desc_clean)
+    if director and director.lower() not in desc_low:
+        parts.append("რეჟისორი: " + director)
+    if actors:
+        kept_actors = []
+        for a in actors:
+            a_clean = clean_desc_text(a)
+            if a_clean and a_clean.lower() not in desc_low and a_clean.lower() not in [x.lower() for x in kept_actors]:
+                kept_actors.append(a_clean)
+            if len(kept_actors) >= 4:
+                break
+        if kept_actors:
+            parts.append("მსახიობები: " + ", ".join(kept_actors))
+    full = " — ".join(parts[:2]) if (meta and desc_clean) else (parts[0] if parts else "")
+    extra = parts[2:] if (meta and desc_clean) else parts[1:]
+    if extra:
+        full = (full + " | " + " • ".join(extra)) if full else " • ".join(extra)
+    if len(full) > MAX_DESC_LEN:
+        full = full[:MAX_DESC_LEN - 1].rstrip(" ,;:-•|") + "…"
+    return full
+
+
 def dedupe_and_normalize_programmes(progs: list) -> list:
     """Sort by start time and guarantee non-overlapping, monotonic intervals for O(log N) client binary search."""
     if not progs:
         return []
-    progs.sort(key=lambda x: (x[0], -x[1]))
+    progs.sort(key=lambda x: (x[0], -x[1], -(1 if len(x) > 3 and x[3] else 0)))
     deduped = []
     for p in progs:
         st, en, ti = p[0], p[1], p[2]
+        ds = p[3] if len(p) > 3 and p[3] else ""
         if st <= 0 or en <= st or not ti:
             continue
+        item = [st, en, ti, ds] if ds else [st, en, ti]
         if not deduped:
-            deduped.append([st, en, ti])
+            deduped.append(item)
             continue
         prev = deduped[-1]
         if st == prev[0]:
+            if ds and len(prev) == 3:
+                prev.append(ds)
             continue
         if st < prev[1]:
             # If completely enclosed inside previous programme, skip duplicate/stale overlap
@@ -138,7 +191,7 @@ def dedupe_and_normalize_programmes(progs: list) -> list:
             prev[1] = st
             if prev[1] <= prev[0]:
                 deduped.pop()
-        deduped.append([st, en, ti])
+        deduped.append(item)
     return deduped
 
 
@@ -176,17 +229,48 @@ def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live
                     stop = parse_xmltv_time(elem.attrib.get("stop", ""))
                     if start > 0 and stop > start and stop >= min_stop and start <= max_start:
                         title = ""
+                        title_is_ka = False
+                        desc = ""
+                        desc_is_ka = False
+                        year = ""
+                        cats = []
+                        director = ""
+                        actors = []
                         for child in elem:
-                            if child.tag.split("}")[-1] == "title" and child.text and child.text.strip():
+                            ctag = child.tag.split("}")[-1]
+                            if ctag == "title" and child.text and child.text.strip():
                                 cand_title = child.text.strip()
                                 lang = (child.attrib.get("lang") or "").lower()
                                 is_ka = lang in ("ka", "ge", "geo", "kat") or has_georgian_text(cand_title)
-                                if is_ka or not title:
+                                if (is_ka and not title_is_ka) or not title:
                                     title = cand_title
                                     if is_ka:
-                                        break
+                                        title_is_ka = True
+                            elif ctag == "desc" and child.text and child.text.strip():
+                                cand_desc = child.text.strip()
+                                lang = (child.attrib.get("lang") or "").lower()
+                                is_ka = lang in ("ka", "ge", "geo", "kat") or has_georgian_text(cand_desc)
+                                if (is_ka and not desc_is_ka) or not desc:
+                                    desc = cand_desc
+                                    if is_ka:
+                                        desc_is_ka = True
+                            elif ctag == "date" and child.text and not year:
+                                m_yr = re.search(r"(19|20)\d{2}", child.text)
+                                if m_yr:
+                                    year = m_yr.group(0)
+                            elif ctag == "category" and child.text and child.text.strip() and len(cats) < 3:
+                                cats.append(child.text.strip())
+                            elif ctag == "credits":
+                                for cr in child:
+                                    cr_tag = cr.tag.split("}")[-1]
+                                    if cr_tag == "director" and cr.text and cr.text.strip() and not director:
+                                        director = cr.text.strip()
+                                    elif cr_tag == "actor" and cr.text and cr.text.strip() and len(actors) < 5:
+                                        actors.append(cr.text.strip())
                         if title:
-                            src_programs.setdefault(cid, []).append([start, stop, title])
+                            compact_desc = build_compact_desc(desc, year, cats, director, actors)
+                            entry = [start, stop, title, compact_desc] if compact_desc else [start, stop, title]
+                            src_programs.setdefault(cid, []).append(entry)
                             if stop > now_utc:
                                 src_live.add(cid)
                 elem.clear()
@@ -265,7 +349,7 @@ def main():
             prepared_files[low_safe + ".json"] = payload
 
         # 2. კომპაქტური 24-საათიანი სლოტი _now_grid.json-ისთვის (1 მოთხოვნა მთელი ფლეილისტისთვის!)
-        g_slice = [p for p in deduped if p[1] >= grid_min_stop and p[0] <= grid_max_start][:GRID_MAX_PER_CH]
+        g_slice = [[p[0], p[1], p[2]] for p in deduped if p[1] >= grid_min_stop and p[0] <= grid_max_start][:GRID_MAX_PER_CH]
         has_ka = any(has_georgian_text(p[2]) for p in g_slice) if g_slice else False
         if g_slice:
             now_grid[safe_id] = g_slice
