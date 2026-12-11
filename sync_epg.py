@@ -114,7 +114,7 @@ def download_stream(url: str):
     return resp, resp
 
 
-MAX_DESC_LEN = 420
+MAX_DESC_LEN = 2500
 
 
 def clean_desc_text(text: str) -> str:
@@ -158,7 +158,7 @@ def build_compact_desc(desc: str, year: str, cats: list, director: str, actors: 
             a_clean = clean_desc_text(a)
             if a_clean and a_clean.lower() not in desc_low and a_clean.lower() not in [x.lower() for x in kept_actors]:
                 kept_actors.append(a_clean)
-            if len(kept_actors) >= 4:
+            if len(kept_actors) >= 10:
                 break
         if kept_actors:
             parts.append("მსახიობები: " + ", ".join(kept_actors))
@@ -276,7 +276,7 @@ def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live
                                     cr_tag = cr.tag.split("}")[-1]
                                     if cr_tag == "director" and cr.text and cr.text.strip() and not director:
                                         director = cr.text.strip()
-                                    elif cr_tag == "actor" and cr.text and cr.text.strip() and len(actors) < 5:
+                                    elif cr_tag == "actor" and cr.text and cr.text.strip() and len(actors) < 12:
                                         actors.append(cr.text.strip())
                         if title:
                             compact_desc = build_compact_desc(desc, year, cats, director, actors)
