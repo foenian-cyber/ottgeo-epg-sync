@@ -121,6 +121,14 @@ def clean_desc_text(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "")).strip()
 
 
+def normalize_prog_title(title: str) -> str:
+    s = (title or "").lower().strip()
+    s = re.sub(r'^\s*(?:х/ф|м/ф|д/ф|т/с|м/с|к/ф|ф-м|фильм|сериал|мультфильм)[\s.:!"«-]+', "", s)
+    s = re.sub(r"\(\s*\d+\+\s*\)|\b\d+\+", " ", s)
+    s = re.sub(r"[^a-z0-9\u0400-\u04ff\u10a0-\u10ff]+", "", s)
+    return s if len(s) >= 4 else ""
+
+
 def build_compact_desc(desc: str, year: str, cats: list, director: str, actors: list) -> str:
     parts = []
     meta = []
@@ -195,7 +203,7 @@ def dedupe_and_normalize_programmes(progs: list) -> list:
     return deduped
 
 
-def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live_covered_cids: set, now_utc: int, min_stop: int, max_start: int) -> int:
+def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live_covered_cids: set, desc_by_alias_start: dict, desc_by_title: dict, now_utc: int, min_stop: int, max_start: int) -> int:
     print(f"Downloading {url} ...")
     # ვბლოკავთ მხოლოდ იმ არხებს, რომლებსაც წინა წყაროდან უკვე აქვთ მიმდინარე/მომდევნო (ცოცხალი) გადაცემები!
     # ყველა ჩანაწერი ჯერ დროებით ბუფერში იკრიბება და მთავარ ბაზაში ემატება მხოლოდ XML-ის სრული, უშეცდომო წაკითხვის შემდეგ.
@@ -203,6 +211,8 @@ def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live
     src_programs = {}
     src_aliases = {}
     src_live = set()
+    src_desc_alias = {}
+    src_desc_title = {}
 
     stream, raw_resp = download_stream(url)
     try:
@@ -224,10 +234,11 @@ def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live
 
             elif tag == "programme":
                 cid = (elem.attrib.get("channel") or "").strip()
-                if cid and cid not in locked_cids:
+                if cid:
                     start = parse_xmltv_time(elem.attrib.get("start", ""))
                     stop = parse_xmltv_time(elem.attrib.get("stop", ""))
                     if start > 0 and stop > start and stop >= min_stop and start <= max_start:
+                        is_locked = cid in locked_cids
                         title = ""
                         title_is_ka = False
                         desc = ""
@@ -269,10 +280,25 @@ def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live
                                         actors.append(cr.text.strip())
                         if title:
                             compact_desc = build_compact_desc(desc, year, cats, director, actors)
-                            entry = [start, stop, title, compact_desc] if compact_desc else [start, stop, title]
-                            src_programs.setdefault(cid, []).append(entry)
-                            if stop > now_utc:
-                                src_live.add(cid)
+                            if compact_desc:
+                                # Save for cross-source enrichment (e.g. 1lot.tv has title only, gabbarit/tvteam has full synopsis & actors)
+                                sb = round(start / 300)
+                                for al in src_aliases.get(cid, {cid}):
+                                    nk = normalize_alias_key(al)
+                                    if nk:
+                                        prev_d = src_desc_alias.get((nk, sb))
+                                        if not prev_d or len(compact_desc) > len(prev_d):
+                                            src_desc_alias[(nk, sb)] = compact_desc
+                                nt = normalize_prog_title(title)
+                                if nt:
+                                    prev_t = src_desc_title.get(nt)
+                                    if not prev_t or len(compact_desc) > len(prev_t):
+                                        src_desc_title[nt] = compact_desc
+                            if not is_locked:
+                                entry = [start, stop, title, compact_desc] if compact_desc else [start, stop, title]
+                                src_programs.setdefault(cid, []).append(entry)
+                                if stop > now_utc:
+                                    src_live.add(cid)
                 elem.clear()
     finally:
         try:
@@ -290,6 +316,12 @@ def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live
         channel_aliases.setdefault(cid, set()).update(alias_set)
     for cid, plist in src_programs.items():
         channels_programs.setdefault(cid, []).extend(plist)
+    for k_as, v_as in src_desc_alias.items():
+        if k_as not in desc_by_alias_start or len(v_as) > len(desc_by_alias_start[k_as]):
+            desc_by_alias_start[k_as] = v_as
+    for k_t, v_t in src_desc_title.items():
+        if k_t not in desc_by_title or len(v_t) > len(desc_by_title[k_t]):
+            desc_by_title[k_t] = v_t
     live_covered_cids.update(src_live)
 
     print(f"  -> +{len(src_programs)} channels updated from {url} (total live-covered: {len(live_covered_cids)})")
@@ -307,12 +339,14 @@ def main():
     channels_programs = {}
     channel_aliases = {}
     live_covered_cids = set()
+    desc_by_alias_start = {}
+    desc_by_title = {}
 
     for group in EPG_SOURCE_GROUPS:
         group_ok = False
         for src in group:
             try:
-                added = ingest_source(src, channels_programs, channel_aliases, live_covered_cids, now_utc, min_stop, max_start)
+                added = ingest_source(src, channels_programs, channel_aliases, live_covered_cids, desc_by_alias_start, desc_by_title, now_utc, min_stop, max_start)
                 if added > 0:
                     group_ok = True
                     break
@@ -332,10 +366,32 @@ def main():
     ka_grid_ids = set()
     alias_pending = []
 
+    enriched_count = 0
     for cid, progs in channels_programs.items():
         deduped = dedupe_and_normalize_programmes(progs)
         if not deduped:
             continue
+        cid_norm_aliases = []
+        for raw_a in channel_aliases.get(cid, {cid}):
+            na = normalize_alias_key(raw_a)
+            if na and na not in cid_norm_aliases:
+                cid_norm_aliases.append(na)
+        for prog_item in deduped:
+            if len(prog_item) >= 4 and prog_item[3]:
+                continue
+            sb = round(prog_item[0] / 300)
+            found_d = ""
+            for na in cid_norm_aliases:
+                found_d = desc_by_alias_start.get((na, sb)) or desc_by_alias_start.get((na, sb - 1)) or desc_by_alias_start.get((na, sb + 1)) or ""
+                if found_d:
+                    break
+            if not found_d:
+                nt = normalize_prog_title(prog_item[2])
+                if nt:
+                    found_d = desc_by_title.get(nt, "")
+            if found_d:
+                prog_item.append(found_d)
+                enriched_count += 1
 
         safe_id = sanitize_filename(cid)
         if not safe_id:
@@ -406,7 +462,7 @@ def main():
         json.dump(grid_obj, f, ensure_ascii=False, separators=(",", ":"))
 
     grid_kb = os.path.getsize(grid_path) / 1024.0
-    print(f"Done! {written} archive JSONs, {len(now_grid)} live grid channels, {len(alias_index)} aliases (_now_grid.json = {grid_kb:.1f} KB).")
+    print(f"Done! {written} archive JSONs, {len(now_grid)} live grid channels, {len(alias_index)} aliases, +{enriched_count} enriched descriptions (_now_grid.json = {grid_kb:.1f} KB).")
 
 
 if __name__ == "__main__":
