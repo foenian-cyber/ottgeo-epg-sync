@@ -1,5 +1,4 @@
 import hashlib
-import hmac
 import io
 import json
 import os
@@ -12,7 +11,7 @@ from typing import Dict, Optional, Tuple
 import requests
 from bs4 import BeautifulSoup
 
-# Pillow 10+ compatibility shim for ddddocr (if an older ddddocr release references Image.ANTIALIAS)
+# Pillow 10+ compatibility shim for ddddocr
 try:
     from PIL import Image, ImageOps
 
@@ -35,7 +34,7 @@ LOGIN_URL = f"{BASE_URL}/index.php"
 CAPTCHA_URL = f"{BASE_URL}/secCode2.php"
 USERS_URL = f"{BASE_URL}/dealer_iptv.php?action=adminUsers"
 
-OUTPUT_PATH = os.path.join("epg_data", "_expirations.json")
+KV_KEY = "USER_EXPIRATIONS"
 MIN_USERS_SAFETY = 500
 MAX_CAPTCHA_ATTEMPTS = 25
 MAX_PAGES = 50
@@ -76,7 +75,6 @@ def create_ocr_clients():
     ):
         try:
             client = ddddocr.DdddOcr(**kwargs)
-
             clients.append(client)
             if len(clients) >= 2:
                 break
@@ -107,10 +105,11 @@ def preprocess_captcha_bytes(image_bytes: bytes) -> list:
             w, h = contrasted.size
             resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
             upscaled = contrasted.resize((max(1, w * 2), max(1, h * 2)), resample)
+
             buf1 = io.BytesIO()
             upscaled.save(buf1, format="PNG")
             out.append(buf1.getvalue())
-            # Also try clean binary threshold & inverted (for light-on-dark captchas)
+
             thresh = upscaled.point(lambda p: 255 if p > 150 else 0)
             buf2 = io.BytesIO()
             thresh.save(buf2, format="PNG")
@@ -143,6 +142,7 @@ def solve_captcha(ocr_clients, image_bytes: bytes) -> Tuple[str, str]:
                 return digits, raw_txt
             if len(digits) > len(best):
                 best = digits
+
     if HAS_TESSERACT and HAS_PIL:
         for img_data in candidates[:3]:
             try:
@@ -161,6 +161,7 @@ def solve_captcha(ocr_clients, image_bytes: bytes) -> Tuple[str, str]:
                             best = digits
             except Exception:
                 pass
+
     return best, "|".join(raw_samples)
 
 
@@ -187,12 +188,13 @@ def login_and_fetch_first_page(session: requests.Session, cent_user: str, cent_p
         ctype = (cap_resp.headers.get("Content-Type") or "").split(";")[0].strip()
         if not ctype.startswith("image/"):
             snippet = cap_resp.text[:140].replace("\n", " ")
-            print(f"[Attempt {attempt}/{MAX_CAPTCHA_ATTEMPTS}] Captcha returned non-image (status={cap_resp.status_code}, type={ctype}, body={snippet!r})")
+            print(f"[Attempt {attempt}/{MAX_CAPTCHA_ATTEMPTS}] Captcha non-image (status={cap_resp.status_code}, type={ctype}, body={snippet!r})")
             time.sleep(2.0)
             continue
+
         code, raw_dbg = solve_captcha(ocr_clients, cap_resp.content)
         if len(code) != 5:
-            print(f"[Attempt {attempt}/{MAX_CAPTCHA_ATTEMPTS}] OCR non-5-digit (len={len(code)}, bytes={len(cap_resp.content)}, type={ctype}, raw={raw_dbg!r}), retrying...")
+            print(f"[Attempt {attempt}/{MAX_CAPTCHA_ATTEMPTS}] OCR non-5-digit (len={len(code)}, bytes={len(cap_resp.content)}, raw={raw_dbg!r}), retrying...")
             time.sleep(0.8)
             continue
 
@@ -278,7 +280,7 @@ def has_pagination_page(html: str, page_num: int) -> bool:
 
 def scrape_all_users(session: requests.Session, first_page_html: str) -> Tuple[Dict[str, str], int]:
     all_users, total_skipped = parse_users_html(first_page_html)
-    print(f"Page 1 parsed: {len(all_users)} active users, {total_skipped} without expiration date (e.g. 'нет').")
+    print(f"Page 1 parsed: {len(all_users)} active users, {total_skipped} without expiration date.")
 
     if not has_pagination_page(first_page_html, 2):
         return all_users, total_skipped
@@ -308,40 +310,73 @@ def scrape_all_users(session: requests.Session, first_page_html: str) -> Tuple[D
     return all_users, total_skipped
 
 
-def hash_login(login: str, salt: str) -> str:
-    raw = login.strip().lower().encode("utf-8")
-    if salt:
-        return hmac.new(salt.encode("utf-8"), raw, hashlib.sha256).hexdigest()
-    return hashlib.sha256(raw).hexdigest()
+def sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def write_hashed_expirations(users: Dict[str, str], salt: str, output_path: str = OUTPUT_PATH) -> bool:
-    hashed = {hash_login(k, salt): v for k, v in users.items() if k and v}
-    payload_json = json.dumps(hashed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    new_digest = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+def sync_to_cloudflare_kv(
+    users: Dict[str, str],
+    account_id: str,
+    namespace_id: str,
+    api_token: str,
+) -> bool:
+    payload_json = json.dumps(users, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    new_hash = sha256_hex(payload_json)
 
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    if os.path.exists(output_path):
-        try:
-            with open(output_path, "r", encoding="utf-8") as f:
-                existing_digest = hashlib.sha256(f.read().encode("utf-8")).hexdigest()
-            if existing_digest == new_digest:
-                print(f"No expiration changes detected (SHA-256={new_digest[:12]}...). Skipping file write.")
-                return False
-        except OSError:
-            pass
+    kv_url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
+        f"/storage/kv/namespaces/{namespace_id}/values/{KV_KEY}"
+    )
+    headers = {"Authorization": f"Bearer {api_token}"}
 
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write(payload_json)
+    get_resp = requests.get(kv_url, headers=headers, timeout=REQUEST_TIMEOUT)
+    existing_hash: Optional[str] = None
 
-    print(f"Wrote {output_path} successfully ({len(hashed)} hashed users, {len(payload_json)} bytes).")
+    if get_resp.status_code == 200:
+        existing_hash = sha256_hex(get_resp.text)
+    elif get_resp.status_code == 404:
+        print(f"KV key '{KV_KEY}' does not exist yet; initializing.")
+    else:
+        raise RuntimeError(
+            f"Cloudflare KV GET failed with HTTP {get_resp.status_code}: {get_resp.text[:300]}"
+        )
+
+    if existing_hash == new_hash:
+        print(f"No changes detected (SHA-256={new_hash[:12]}...). Skipping KV PUT to save Free Tier quota.")
+        return False
+
+    put_headers = {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json; charset=utf-8",
+    }
+    put_resp = requests.put(
+        kv_url,
+        headers=put_headers,
+        data=payload_json.encode("utf-8"),
+        timeout=REQUEST_TIMEOUT,
+    )
+    if put_resp.status_code != 200:
+        raise RuntimeError(
+            f"Cloudflare KV PUT failed with HTTP {put_resp.status_code}: {put_resp.text[:300]}"
+        )
+
+    cf_body = put_resp.json()
+    if not cf_body.get("success", False):
+        raise RuntimeError(f"Cloudflare KV PUT returned success=false: {cf_body}")
+
+    print(
+        f"Updated KV key '{KV_KEY}' successfully "
+        f"({len(users)} users, {len(payload_json)} bytes, SHA-256={new_hash[:12]}...)."
+    )
     return True
 
 
 def main() -> int:
     cent_user = require_env("CENT_USER")
     cent_pass = require_env("CENT_PASS")
-    salt = (os.environ.get("EXP_HASH_SALT", "").strip() or os.environ.get("USERS_ENC_KEY", "").strip())
+    cf_account_id = require_env("CF_ACCOUNT_ID")
+    cf_kv_namespace_id = require_env("CF_KV_NAMESPACE_ID")
+    cf_api_token = require_env("CF_API_TOKEN")
 
     session = requests.Session()
     session.headers.update(
@@ -358,12 +393,12 @@ def main() -> int:
     if len(users) < MIN_USERS_SAFETY:
         print(
             f"SAFETY ABORT: Parsed only {len(users)} active users (minimum required: {MIN_USERS_SAFETY}, skipped: {skipped}). "
-            "Output file was NOT modified.",
+            "Cloudflare KV was NOT modified.",
             file=sys.stderr,
         )
         return 1
 
-    write_hashed_expirations(users, salt)
+    sync_to_cloudflare_kv(users, cf_account_id, cf_kv_namespace_id, cf_api_token)
     return 0
 
 
