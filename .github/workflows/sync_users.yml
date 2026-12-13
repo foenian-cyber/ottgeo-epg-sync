@@ -1,15 +1,15 @@
-name: Sync 1cent.tv Expirations to GitHub
+name: Sync 1cent.tv Users to Cloudflare KV
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: sync-users-github
+  group: sync-users-kv
   cancel-in-progress: false
 
 jobs:
@@ -32,21 +32,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install --no-cache-dir requests beautifulsoup4 ddddocr pillow pytesseract
 
-      - name: Run 1cent.tv to GitHub sync
+      - name: Run 1cent.tv to Cloudflare KV sync
         env:
           CENT_USER: ${{ secrets.CENT_USER }}
           CENT_PASS: ${{ secrets.CENT_PASS }}
-          USERS_ENC_KEY: ${{ secrets.USERS_ENC_KEY }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
         run: python sync_users.py
-
-      - name: Commit & Push _expirations.json to repository
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add epg_data/_expirations.json
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: update hashed expirations"
-            git push
-          else
-            echo "No expiration changes to commit."
-          fi
