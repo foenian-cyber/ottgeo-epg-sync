@@ -24,6 +24,12 @@ except ImportError:
 
 import ddddocr
 
+try:
+    import pytesseract
+    HAS_TESSERACT = True
+except ImportError:
+    HAS_TESSERACT = False
+
 BASE_URL = "https://1cent.tv"
 LOGIN_URL = f"{BASE_URL}/index.php"
 CAPTCHA_URL = f"{BASE_URL}/secCode2.php"
@@ -70,11 +76,7 @@ def create_ocr_clients():
     ):
         try:
             client = ddddocr.DdddOcr(**kwargs)
-            if hasattr(client, "set_ranges"):
-                try:
-                    client.set_ranges(0)  # 0 = digits 0-9 only
-                except Exception:
-                    pass
+
             clients.append(client)
             if len(clients) >= 2:
                 break
@@ -108,11 +110,16 @@ def preprocess_captcha_bytes(image_bytes: bytes) -> list:
             buf1 = io.BytesIO()
             upscaled.save(buf1, format="PNG")
             out.append(buf1.getvalue())
-            # Also try clean binary threshold
+            # Also try clean binary threshold & inverted (for light-on-dark captchas)
             thresh = upscaled.point(lambda p: 255 if p > 150 else 0)
             buf2 = io.BytesIO()
             thresh.save(buf2, format="PNG")
             out.append(buf2.getvalue())
+
+            inv = ImageOps.invert(upscaled)
+            buf3 = io.BytesIO()
+            inv.save(buf3, format="PNG")
+            out.append(buf3.getvalue())
     except Exception:
         pass
     return out
@@ -129,13 +136,31 @@ def solve_captcha(ocr_clients, image_bytes: bytes) -> Tuple[str, str]:
                 raw_txt = str(client.classification(img_data) or "")
             except Exception as exc:
                 raw_txt = f"ERR:{exc}"
-            if len(raw_samples) < 3:
+            if len(raw_samples) < 4:
                 raw_samples.append(raw_txt[:20])
             digits = normalize_ocr_digits(raw_txt)
             if len(digits) == 5:
                 return digits, raw_txt
             if len(digits) > len(best):
                 best = digits
+    if HAS_TESSERACT and HAS_PIL:
+        for img_data in candidates[:3]:
+            try:
+                with Image.open(io.BytesIO(img_data)) as pil_img:
+                    for psm in (7, 8):
+                        t_txt = pytesseract.image_to_string(
+                            pil_img,
+                            config=f"--psm {psm} --oem 3 -c tessedit_char_whitelist=0123456789",
+                        )
+                        if len(raw_samples) < 6:
+                            raw_samples.append("T:" + str(t_txt or "").strip()[:16])
+                        digits = normalize_ocr_digits(t_txt)
+                        if len(digits) == 5:
+                            return digits, t_txt.strip()
+                        if len(digits) > len(best):
+                            best = digits
+            except Exception:
+                pass
     return best, "|".join(raw_samples)
 
 
