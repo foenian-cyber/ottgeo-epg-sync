@@ -28,8 +28,9 @@ jobs:
 
       - name: Install dependencies
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr
           python -m pip install --upgrade pip
-          pip install --no-cache-dir requests beautifulsoup4 ddddocr pillow
+          pip install --no-cache-dir requests beautifulsoup4 ddddocr pillow pytesseract
 
       - name: Run 1cent.tv to GitHub sync
         env:
