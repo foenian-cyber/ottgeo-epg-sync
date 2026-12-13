@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -28,7 +29,7 @@ LOGIN_URL = f"{BASE_URL}/index.php"
 CAPTCHA_URL = f"{BASE_URL}/secCode2.php"
 USERS_URL = f"{BASE_URL}/dealer_iptv.php?action=adminUsers"
 
-KV_KEY = "USER_EXPIRATIONS"
+OUTPUT_PATH = os.path.join("epg_data", "_expirations.json")
 MIN_USERS_SAFETY = 500
 MAX_CAPTCHA_ATTEMPTS = 25
 MAX_PAGES = 50
@@ -263,73 +264,40 @@ def scrape_all_users(session: requests.Session, first_page_html: str) -> Tuple[D
     return all_users, total_skipped
 
 
-def sha256_hex(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+def hash_login(login: str, salt: str) -> str:
+    raw = login.strip().lower().encode("utf-8")
+    if salt:
+        return hmac.new(salt.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+    return hashlib.sha256(raw).hexdigest()
 
 
-def sync_to_cloudflare_kv(
-    users: Dict[str, str],
-    account_id: str,
-    namespace_id: str,
-    api_token: str,
-) -> bool:
-    payload_json = json.dumps(users, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    new_hash = sha256_hex(payload_json)
+def write_hashed_expirations(users: Dict[str, str], salt: str, output_path: str = OUTPUT_PATH) -> bool:
+    hashed = {hash_login(k, salt): v for k, v in users.items() if k and v}
+    payload_json = json.dumps(hashed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    new_digest = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
 
-    kv_url = (
-        f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
-        f"/storage/kv/namespaces/{namespace_id}/values/{KV_KEY}"
-    )
-    headers = {"Authorization": f"Bearer {api_token}"}
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    if os.path.exists(output_path):
+        try:
+            with open(output_path, "r", encoding="utf-8") as f:
+                existing_digest = hashlib.sha256(f.read().encode("utf-8")).hexdigest()
+            if existing_digest == new_digest:
+                print(f"No expiration changes detected (SHA-256={new_digest[:12]}...). Skipping file write.")
+                return False
+        except OSError:
+            pass
 
-    get_resp = requests.get(kv_url, headers=headers, timeout=REQUEST_TIMEOUT)
-    existing_hash: Optional[str] = None
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(payload_json)
 
-    if get_resp.status_code == 200:
-        existing_hash = sha256_hex(get_resp.text)
-    elif get_resp.status_code == 404:
-        print(f"KV key '{KV_KEY}' does not exist yet; initializing.")
-    else:
-        raise RuntimeError(
-            f"Cloudflare KV GET failed with HTTP {get_resp.status_code}: {get_resp.text[:300]}"
-        )
-
-    if existing_hash == new_hash:
-        print(f"No changes detected (SHA-256={new_hash[:12]}...). Skipping KV PUT to save Free Tier quota.")
-        return False
-
-    put_headers = {
-        "Authorization": f"Bearer {api_token}",
-        "Content-Type": "application/json; charset=utf-8",
-    }
-    put_resp = requests.put(
-        kv_url,
-        headers=put_headers,
-        data=payload_json.encode("utf-8"),
-        timeout=REQUEST_TIMEOUT,
-    )
-    if put_resp.status_code != 200:
-        raise RuntimeError(
-            f"Cloudflare KV PUT failed with HTTP {put_resp.status_code}: {put_resp.text[:300]}"
-        )
-
-    cf_body = put_resp.json()
-    if not cf_body.get("success", False):
-        raise RuntimeError(f"Cloudflare KV PUT returned success=false: {cf_body}")
-
-    print(
-        f"Updated KV key '{KV_KEY}' successfully "
-        f"({len(users)} users, {len(payload_json)} bytes, SHA-256={new_hash[:12]}...)."
-    )
+    print(f"Wrote {output_path} successfully ({len(hashed)} hashed users, {len(payload_json)} bytes).")
     return True
 
 
 def main() -> int:
     cent_user = require_env("CENT_USER")
     cent_pass = require_env("CENT_PASS")
-    cf_account_id = require_env("CF_ACCOUNT_ID")
-    cf_kv_namespace_id = require_env("CF_KV_NAMESPACE_ID")
-    cf_api_token = require_env("CF_API_TOKEN")
+    salt = (os.environ.get("EXP_HASH_SALT", "").strip() or os.environ.get("USERS_ENC_KEY", "").strip())
 
     session = requests.Session()
     session.headers.update(
@@ -346,12 +314,12 @@ def main() -> int:
     if len(users) < MIN_USERS_SAFETY:
         print(
             f"SAFETY ABORT: Parsed only {len(users)} active users (minimum required: {MIN_USERS_SAFETY}, skipped: {skipped}). "
-            "Cloudflare KV was NOT modified.",
+            "Output file was NOT modified.",
             file=sys.stderr,
         )
         return 1
 
-    sync_to_cloudflare_kv(users, cf_account_id, cf_kv_namespace_id, cf_api_token)
+    write_hashed_expirations(users, salt)
     return 0
 
 
