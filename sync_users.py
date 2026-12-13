@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 import re
@@ -12,12 +13,13 @@ from bs4 import BeautifulSoup
 
 # Pillow 10+ compatibility shim for ddddocr (if an older ddddocr release references Image.ANTIALIAS)
 try:
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     if not hasattr(Image, "ANTIALIAS") and hasattr(Image, "Resampling"):
         Image.ANTIALIAS = Image.Resampling.LANCZOS  # type: ignore[attr-defined]
+    HAS_PIL = True
 except ImportError:
-    pass
+    HAS_PIL = False
 
 import ddddocr
 
@@ -28,7 +30,7 @@ USERS_URL = f"{BASE_URL}/dealer_iptv.php?action=adminUsers"
 
 KV_KEY = "USER_EXPIRATIONS"
 MIN_USERS_SAFETY = 500
-MAX_CAPTCHA_ATTEMPTS = 10
+MAX_CAPTCHA_ATTEMPTS = 25
 MAX_PAGES = 50
 REQUEST_TIMEOUT = 30
 
@@ -38,6 +40,18 @@ USER_AGENT = (
     "Chrome/131.0.0.0 Safari/537.36"
 )
 
+OCR_CHAR_MAP = str.maketrans({
+    "O": "0", "o": "0", "Q": "0", "D": "0",
+    "I": "1", "l": "1", "|": "1", "!": "1",
+    "Z": "2", "z": "2",
+    "A": "4",
+    "S": "5", "s": "5",
+    "G": "6", "b": "6",
+    "T": "7",
+    "B": "8",
+    "g": "9", "q": "9",
+})
+
 
 def require_env(name: str) -> str:
     value = os.environ.get(name, "").strip()
@@ -46,17 +60,69 @@ def require_env(name: str) -> str:
     return value
 
 
-def create_ocr_client():
+def create_ocr_clients():
+    clients = []
+    for kwargs in (
+        {"show_ad": False, "beta": True},
+        {"show_ad": False},
+        {},
+    ):
+        try:
+            client = ddddocr.DdddOcr(**kwargs)
+            if hasattr(client, "set_ranges"):
+                try:
+                    client.set_ranges(0)  # 0 = digits 0-9 only
+                except Exception:
+                    pass
+            clients.append(client)
+            if len(clients) >= 2:
+                break
+        except TypeError:
+            continue
+        except Exception:
+            continue
+    if not clients:
+        clients.append(ddddocr.DdddOcr())
+    return clients
+
+
+def normalize_ocr_digits(raw: str) -> str:
+    mapped = str(raw or "").strip().translate(OCR_CHAR_MAP)
+    return re.sub(r"\D", "", mapped)
+
+
+def preprocess_captcha_bytes(image_bytes: bytes) -> Optional[bytes]:
+    if not HAS_PIL:
+        return None
     try:
-        return ddddocr.DdddOcr(show_ad=False)
-    except TypeError:
-        return ddddocr.DdddOcr()
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            gray = ImageOps.grayscale(img)
+            contrasted = ImageOps.autocontrast(gray, cutoff=2)
+            w, h = contrasted.size
+            resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+            upscaled = contrasted.resize((max(1, w * 2), max(1, h * 2)), resample)
+            buf = io.BytesIO()
+            upscaled.save(buf, format="PNG")
+            return buf.getvalue()
+    except Exception:
+        return None
 
 
-def solve_captcha(ocr_client, image_bytes: bytes) -> str:
-    raw = ocr_client.classification(image_bytes)
-    digits = re.sub(r"\D", "", str(raw or ""))
-    return digits
+def solve_captcha(ocr_clients, image_bytes: bytes) -> str:
+    candidates = [image_bytes]
+    enhanced = preprocess_captcha_bytes(image_bytes)
+    if enhanced:
+        candidates.append(enhanced)
+
+    best = ""
+    for img_data in candidates:
+        for client in ocr_clients:
+            digits = normalize_ocr_digits(client.classification(img_data))
+            if len(digits) == 5:
+                return digits
+            if len(digits) > len(best):
+                best = digits
+    return best
 
 
 def is_login_page(html: str) -> bool:
@@ -66,7 +132,7 @@ def is_login_page(html: str) -> bool:
 
 
 def login_and_fetch_first_page(session: requests.Session, cent_user: str, cent_pass: str) -> str:
-    ocr_client = create_ocr_client()
+    ocr_clients = create_ocr_clients()
 
     init_resp = session.get(LOGIN_URL, timeout=REQUEST_TIMEOUT)
     init_resp.raise_for_status()
@@ -79,10 +145,10 @@ def login_and_fetch_first_page(session: requests.Session, cent_user: str, cent_p
         )
         cap_resp.raise_for_status()
 
-        code = solve_captcha(ocr_client, cap_resp.content)
+        code = solve_captcha(ocr_clients, cap_resp.content)
         if len(code) != 5:
             print(f"[Attempt {attempt}/{MAX_CAPTCHA_ATTEMPTS}] OCR returned non-5-digit code (len={len(code)}), retrying...")
-            time.sleep(1.0)
+            time.sleep(0.8)
             continue
 
         payload = {
@@ -103,7 +169,7 @@ def login_and_fetch_first_page(session: requests.Session, cent_user: str, cent_p
 
         if is_login_page(login_resp.text):
             print(f"[Attempt {attempt}/{MAX_CAPTCHA_ATTEMPTS}] Login rejected (captcha or credentials), retrying...")
-            time.sleep(1.5)
+            time.sleep(1.2)
             continue
 
         users_resp = session.get(
@@ -116,7 +182,7 @@ def login_and_fetch_first_page(session: requests.Session, cent_user: str, cent_p
 
         if is_login_page(users_resp.text):
             print(f"[Attempt {attempt}/{MAX_CAPTCHA_ATTEMPTS}] Session not authenticated on adminUsers, retrying...")
-            time.sleep(1.5)
+            time.sleep(1.2)
             continue
 
         print(f"Authenticated to 1cent.tv on attempt {attempt}.")
