@@ -1,0 +1,41 @@
+name: Sync 1cent.tv Users to Cloudflare KV
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-users-kv
+  cancel-in-progress: false
+
+jobs:
+  sync-users:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir requests beautifulsoup4 ddddocr pillow
+
+      - name: Run 1cent.tv to Cloudflare KV sync
+        env:
+          CENT_USER: ${{ secrets.CENT_USER }}
+          CENT_PASS: ${{ secrets.CENT_PASS }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: python sync_users.py
