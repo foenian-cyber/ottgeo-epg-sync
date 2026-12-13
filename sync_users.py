@@ -92,38 +92,51 @@ def normalize_ocr_digits(raw: str) -> str:
     return re.sub(r"\D", "", mapped)
 
 
-def preprocess_captcha_bytes(image_bytes: bytes) -> Optional[bytes]:
+def preprocess_captcha_bytes(image_bytes: bytes) -> list:
+    out = []
     if not HAS_PIL:
-        return None
+        return out
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
-            gray = ImageOps.grayscale(img)
-            contrasted = ImageOps.autocontrast(gray, cutoff=2)
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            flat = Image.alpha_composite(bg, rgba).convert("L")
+            contrasted = ImageOps.autocontrast(flat, cutoff=2)
             w, h = contrasted.size
             resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
             upscaled = contrasted.resize((max(1, w * 2), max(1, h * 2)), resample)
-            buf = io.BytesIO()
-            upscaled.save(buf, format="PNG")
-            return buf.getvalue()
+            buf1 = io.BytesIO()
+            upscaled.save(buf1, format="PNG")
+            out.append(buf1.getvalue())
+            # Also try clean binary threshold
+            thresh = upscaled.point(lambda p: 255 if p > 150 else 0)
+            buf2 = io.BytesIO()
+            thresh.save(buf2, format="PNG")
+            out.append(buf2.getvalue())
     except Exception:
-        return None
+        pass
+    return out
 
 
-def solve_captcha(ocr_clients, image_bytes: bytes) -> str:
-    candidates = [image_bytes]
-    enhanced = preprocess_captcha_bytes(image_bytes)
-    if enhanced:
-        candidates.append(enhanced)
+def solve_captcha(ocr_clients, image_bytes: bytes) -> Tuple[str, str]:
+    candidates = [image_bytes] + preprocess_captcha_bytes(image_bytes)
 
     best = ""
+    raw_samples = []
     for img_data in candidates:
         for client in ocr_clients:
-            digits = normalize_ocr_digits(client.classification(img_data))
+            try:
+                raw_txt = str(client.classification(img_data) or "")
+            except Exception as exc:
+                raw_txt = f"ERR:{exc}"
+            if len(raw_samples) < 3:
+                raw_samples.append(raw_txt[:20])
+            digits = normalize_ocr_digits(raw_txt)
             if len(digits) == 5:
-                return digits
+                return digits, raw_txt
             if len(digits) > len(best):
                 best = digits
-    return best
+    return best, "|".join(raw_samples)
 
 
 def is_login_page(html: str) -> bool:
@@ -146,9 +159,15 @@ def login_and_fetch_first_page(session: requests.Session, cent_user: str, cent_p
         )
         cap_resp.raise_for_status()
 
-        code = solve_captcha(ocr_clients, cap_resp.content)
+        ctype = (cap_resp.headers.get("Content-Type") or "").split(";")[0].strip()
+        if not ctype.startswith("image/"):
+            snippet = cap_resp.text[:140].replace("\n", " ")
+            print(f"[Attempt {attempt}/{MAX_CAPTCHA_ATTEMPTS}] Captcha returned non-image (status={cap_resp.status_code}, type={ctype}, body={snippet!r})")
+            time.sleep(2.0)
+            continue
+        code, raw_dbg = solve_captcha(ocr_clients, cap_resp.content)
         if len(code) != 5:
-            print(f"[Attempt {attempt}/{MAX_CAPTCHA_ATTEMPTS}] OCR returned non-5-digit code (len={len(code)}), retrying...")
+            print(f"[Attempt {attempt}/{MAX_CAPTCHA_ATTEMPTS}] OCR non-5-digit (len={len(code)}, bytes={len(cap_resp.content)}, type={ctype}, raw={raw_dbg!r}), retrying...")
             time.sleep(0.8)
             continue
 
