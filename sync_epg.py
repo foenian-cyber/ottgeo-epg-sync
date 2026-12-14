@@ -30,6 +30,7 @@ EPG_SOURCE_GROUPS = [
     # 4) IPTVX.one სრული (ავსებს დარჩენილ match-football1..3, okko-sport, megogo-sport, viju ID-ებს)
     [
         "https://iptvx.one/epg/epg.xml.gz",
+        "http://epg.it999.ru/edem.xml.gz",
     ],
 ]
 
@@ -225,7 +226,7 @@ def dedupe_and_normalize_programmes(progs: list) -> list:
     return deduped
 
 
-def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live_covered_cids: set, desc_by_alias_start: dict, desc_by_title: dict, now_utc: int, min_stop: int, max_start: int) -> int:
+def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live_covered_cids: set, desc_by_alias_start: dict, desc_by_title: dict, now_utc: int, min_stop: int, max_start: int):
     print(f"Downloading {url} ...")
     # ვბლოკავთ მხოლოდ იმ არხებს, რომლებსაც წინა წყაროდან უკვე აქვთ მიმდინარე/მომდევნო (ცოცხალი) გადაცემები!
     # ყველა ჩანაწერი ჯერ დროებით ბუფერში იკრიბება და მთავარ ბაზაში ემატება მხოლოდ XML-ის სრული, უშეცდომო წაკითხვის შემდეგ.
@@ -346,8 +347,8 @@ def ingest_source(url: str, channels_programs: dict, channel_aliases: dict, live
             desc_by_title[k_t] = v_t
     live_covered_cids.update(src_live)
 
-    print(f"  -> +{len(src_programs)} channels updated from {url} (total live-covered: {len(live_covered_cids)})")
-    return len(src_programs)
+    print(f"  -> +{len(src_programs)} channels updated ({len(src_live)} live) from {url} (total live-covered: {len(live_covered_cids)})")
+    return len(src_programs), len(src_live)
 
 
 def main():
@@ -368,15 +369,15 @@ def main():
         group_ok = False
         for src in group:
             try:
-                added = ingest_source(src, channels_programs, channel_aliases, live_covered_cids, desc_by_alias_start, desc_by_title, now_utc, min_stop, max_start)
-                if added > 0:
+                added, live_added = ingest_source(src, channels_programs, channel_aliases, live_covered_cids, desc_by_alias_start, desc_by_title, now_utc, min_stop, max_start)
+                if live_added >= 20:
                     group_ok = True
                     break
-                print(f"  -> 0 new channels from {src}, trying fallback mirror if available...")
+                print(f"  -> Only {live_added} live channels from {src} (added={added}), trying fallback mirror for Monday/rollover coverage...")
             except Exception as e:
                 print(f"Error processing {src}: {e}")
         if not group_ok and len(group) > 1:
-            print(f"Warning: all mirrors in group failed or yielded 0 new channels: {group}")
+            print(f"Warning: all mirrors in group failed or yielded <20 live channels: {group}")
 
     if len(channels_programs) < MIN_CHANNELS_SAFETY:
         print(f"Safety guard triggered: only {len(channels_programs)} channels fetched (< {MIN_CHANNELS_SAFETY}). Keeping existing {OUT_DIR} intact.")
@@ -440,13 +441,38 @@ def main():
 
         alias_pending.append((cid, safe_id, bool(g_slice), has_ka))
 
+    # ორშაბათის დაცვა: თუ წინა _now_grid.json-ში არხს ჯერ კიდევ აქვს ცოცხალი გადაცემები,
+    # მაგრამ წყაროს დროებითი განახლების გამო ამ გაშვებაში გამოტოვა — შევინარჩუნოთ ძველი ცოცხალი პროგრამა!
+    preserved_grid = 0
+    preserved_files = set()
+    prev_grid_path = os.path.join(OUT_DIR, "_now_grid.json")
+    if os.path.exists(prev_grid_path):
+        try:
+            with open(prev_grid_path, "r", encoding="utf-8") as pf:
+                prev_obj = json.load(pf)
+            prev_g = prev_obj.get("g") if isinstance(prev_obj, dict) else None
+            if isinstance(prev_g, dict):
+                for prev_id, prev_slots in prev_g.items():
+                    if prev_id in now_grid or not isinstance(prev_slots, list):
+                        continue
+                    still_live = [s for s in prev_slots if isinstance(s, list) and len(s) >= 3 and s[1] > now_utc and s[0] <= grid_max_start][:GRID_MAX_PER_CH]
+                    if still_live:
+                        now_grid[prev_id] = still_live
+                        preserved_files.add(prev_id + ".json")
+                        preserved_grid += 1
+        except Exception as e:
+            print(f"Warning: could not read previous _now_grid.json for carryover: {e}")
+
+    if preserved_grid > 0:
+        print(f"Carryover protection: preserved {preserved_grid} live channels from previous EPG grid.")
+
     if len(now_grid) < MIN_CHANNELS_SAFETY:
         print(f"Safety guard triggered: only {len(now_grid)} live grid channels (< {MIN_CHANNELS_SAFETY}). Keeping existing {OUT_DIR} intact.")
         return
 
-    # ძველი ფაილების გასუფთავება მხოლოდ მას შემდეგ, რაც ორივე safety guard წარმატებით გავიარეთ
+    # ძველი ფაილების გასუფთავება (არ ვშლით შენარჩუნებულ ცოცხალ ფაილებს და _expirations.json-ს)
     for old_f in os.listdir(OUT_DIR):
-        if old_f.endswith(".json"):
+        if old_f.endswith(".json") and old_f not in preserved_files and old_f != "_expirations.json":
             try:
                 os.remove(os.path.join(OUT_DIR, old_f))
             except Exception:
