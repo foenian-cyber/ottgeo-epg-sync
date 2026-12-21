@@ -73,6 +73,14 @@ def sanitize_filename(ch_id: str) -> str:
     return safe[:120]
 
 
+def is_valid_safe_id(safe_id: str) -> bool:
+    if not safe_id:
+        return False
+    if re.fullmatch(r"[_.-]+", safe_id) or safe_id.startswith("___"):
+        return False
+    return True
+
+
 def normalize_alias_key(name: str) -> str:
     if not name:
         return ""
@@ -417,47 +425,49 @@ def main():
                 enriched_count += 1
 
         safe_id = sanitize_filename(cid)
-        if not safe_id:
+        if not is_valid_safe_id(safe_id):
             continue
 
         payload = json.dumps(deduped, ensure_ascii=False, separators=(",", ":"))
         prepared_files[safe_id + ".json"] = payload
 
         low_safe = sanitize_filename(cid.lower())
-        if low_safe and low_safe != safe_id and (low_safe + ".json") not in prepared_files:
+        if is_valid_safe_id(low_safe) and low_safe != safe_id and (low_safe + ".json") not in prepared_files:
             prepared_files[low_safe + ".json"] = payload
 
         # 2. კომპაქტური 24-საათიანი სლოტი _now_grid.json-ისთვის (1 მოთხოვნა მთელი ფლეილისტისთვის!)
+        # არ ვწერთ low_safe დუბლიკატს _now_grid.json-ში, რადგან კლიენტი _aliases.json/obj.a-ით პოულობს ზუსტ safe_id-ს.
         g_slice = [[p[0], p[1], p[2]] for p in deduped if p[1] >= grid_min_stop and p[0] <= grid_max_start][:GRID_MAX_PER_CH]
         has_ka = any(has_georgian_text(p[2]) for p in g_slice) if g_slice else False
         if g_slice:
             now_grid[safe_id] = g_slice
             if has_ka:
                 ka_grid_ids.add(safe_id)
-            if low_safe and low_safe != safe_id and low_safe not in now_grid:
-                now_grid[low_safe] = g_slice
-                if has_ka:
-                    ka_grid_ids.add(low_safe)
 
         alias_pending.append((cid, safe_id, bool(g_slice), has_ka))
 
     # ორშაბათის დაცვა: თუ წინა _now_grid.json-ში არხს ჯერ კიდევ აქვს ცოცხალი გადაცემები,
-    # მაგრამ წყაროს დროებითი განახლების გამო ამ გაშვებაში გამოტოვა — შევინარჩუნოთ ძველი ცოცხალი პროგრამა!
+    # მაგრამ წყაროს დროებითი განახლების გამო ამ გაშვებაში გამოტოვა — შევინარჩუნოთ ძველი ცოცხალი პროგრამა და მისი ალიასები!
     preserved_grid = 0
+    preserved_ids = set()
     preserved_files = set()
+    prev_aliases = {}
     prev_grid_path = os.path.join(OUT_DIR, "_now_grid.json")
     if os.path.exists(prev_grid_path):
         try:
             with open(prev_grid_path, "r", encoding="utf-8") as pf:
                 prev_obj = json.load(pf)
             prev_g = prev_obj.get("g") if isinstance(prev_obj, dict) else None
+            if isinstance(prev_obj, dict) and isinstance(prev_obj.get("a"), dict):
+                prev_aliases = prev_obj.get("a")
             if isinstance(prev_g, dict):
                 for prev_id, prev_slots in prev_g.items():
-                    if prev_id in now_grid or not isinstance(prev_slots, list):
+                    if prev_id in now_grid or not is_valid_safe_id(prev_id) or not isinstance(prev_slots, list):
                         continue
                     still_live = [s for s in prev_slots if isinstance(s, list) and len(s) >= 3 and s[1] > now_utc and s[0] <= grid_max_start][:GRID_MAX_PER_CH]
                     if still_live:
                         now_grid[prev_id] = still_live
+                        preserved_ids.add(prev_id)
                         preserved_files.add(prev_id + ".json")
                         preserved_grid += 1
         except Exception as e:
@@ -498,6 +508,16 @@ def main():
                     or (has_live and has_ka and prev not in ka_grid_ids)
                 ):
                     alias_index[cand_k] = safe_id
+
+    # Carryover ალიასების აღდგენა მხოლოდ შენარჩუნებული ცოცხალი არხებისთვის (თუ ახალმა ბაზამ არ გადაფარა)
+    restored_aliases = 0
+    if preserved_ids and prev_aliases:
+        for ak, av in prev_aliases.items():
+            if av in preserved_ids and ak not in alias_index:
+                alias_index[ak] = av
+                restored_aliases += 1
+    if restored_aliases > 0:
+        print(f"Carryover protection: restored {restored_aliases} aliases for preserved live channels.")
 
     # _aliases.json (მსუბუქი ცალკე ინდექსი)
     with open(os.path.join(OUT_DIR, "_aliases.json"), "w", encoding="utf-8") as f:
