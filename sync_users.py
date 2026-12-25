@@ -7,6 +7,7 @@ import sys
 import time
 from datetime import datetime
 from typing import Dict, Optional, Tuple
+from urllib.parse import urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -171,7 +172,77 @@ def is_login_page(html: str) -> bool:
     return ('name="secCode2"' in html) or ("name='secCode2'" in html) or ('name="userPass"' in html)
 
 
-def login_and_fetch_first_page(session: requests.Session, cent_user: str, cent_pass: str) -> str:
+def _safe_url_path(url: str) -> str:
+    try:
+        path = urlsplit(str(url or "")).path or "/"
+    except Exception:
+        return "invalid"
+    return re.sub(r"[\x00-\x1f\x7f]", "", path)[:120]
+
+
+def _safe_content_type(resp: requests.Response) -> str:
+    raw = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    return re.sub(r"[\x00-\x1f\x7f]", "", raw)[:40]
+
+
+def describe_users_html(html: str, meta: Optional[Dict[str, object]] = None) -> str:
+    meta = meta or {}
+    soup = BeautifulSoup(html or "", "html.parser")
+
+    title_raw = soup.title.get_text(" ", strip=True) if soup.title else ""
+    title_safe = re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f\x7f]", " ", title_raw)).strip()[:80]
+
+    trs = soup.find_all("tr")
+    max_tds = 0
+    rows_7plus = 0
+    rows_col3_link = 0
+    rows_col7_date = 0
+    for tr in trs:
+        tds = tr.find_all("td")
+        td_count = len(tds)
+        if td_count > max_tds:
+            max_tds = td_count
+        if td_count >= 7:
+            rows_7plus += 1
+            if tds[2].find("a"):
+                rows_col3_link += 1
+            if re.search(r"\b(\d{4}-\d{2}-\d{2})\b", tds[6].get_text(" ", strip=True)):
+                rows_col7_date += 1
+
+    html_low = (html or "").lower()
+    hints = []
+    if is_login_page(html):
+        hints.append("login_fields")
+    if any(tok in html_low for tok in ("logout", "выход")):
+        hints.append("logout")
+    if any(tok in html_low for tok in ("cf-chl", "just a moment", "attention required", "cloudflare", "captcha")):
+        hints.append("challenge")
+    if any(tok in html_low for tok in ("fatal error", "mysql", "sql syntax", "access denied", "maintenance", "service unavailable", "temporarily unavailable", "bad gateway")):
+        hints.append("error")
+    if any(tok in html_low for tok in ("неверн", "ошибка авторизации", "invalid login", "wrong password")):
+        hints.append("auth_error")
+
+    return (
+        f"DIAG: login_status={meta.get('login_status', 'n/a')} "
+        f"login_path={meta.get('login_path', 'n/a')!r} "
+        f"login_len={meta.get('login_len', 'n/a')} "
+        f"users_status={meta.get('users_status', 'n/a')} "
+        f"users_path={meta.get('users_path', 'n/a')!r} "
+        f"users_ctype={meta.get('users_ctype', 'n/a')!r} "
+        f"users_len={len(html or '')} "
+        f"title={title_safe!r} "
+        f"tr={len(trs)} max_tds={max_tds} rows_7plus={rows_7plus} "
+        f"col3_link={rows_col3_link} col7_date={rows_col7_date} "
+        f"hints={hints or ['none']}"
+    )
+
+
+def login_and_fetch_first_page(
+    session: requests.Session,
+    cent_user: str,
+    cent_pass: str,
+    meta: Optional[Dict[str, object]] = None,
+) -> str:
     ocr_clients = create_ocr_clients()
 
     init_resp = session.get(LOGIN_URL, timeout=REQUEST_TIMEOUT)
@@ -231,6 +302,14 @@ def login_and_fetch_first_page(session: requests.Session, cent_user: str, cent_p
             print(f"[Attempt {attempt}/{MAX_CAPTCHA_ATTEMPTS}] Session not authenticated on adminUsers, retrying...")
             time.sleep(1.2)
             continue
+
+        if meta is not None:
+            meta["login_status"] = login_resp.status_code
+            meta["login_path"] = _safe_url_path(login_resp.url)
+            meta["login_len"] = len(login_resp.text or "")
+            meta["users_status"] = users_resp.status_code
+            meta["users_path"] = _safe_url_path(users_resp.url)
+            meta["users_ctype"] = _safe_content_type(users_resp)
 
         print(f"Authenticated to 1cent.tv on attempt {attempt}.")
         return users_resp.text
@@ -387,10 +466,12 @@ def main() -> int:
         }
     )
 
-    first_page_html = login_and_fetch_first_page(session, cent_user, cent_pass)
+    fetch_meta: Dict[str, object] = {}
+    first_page_html = login_and_fetch_first_page(session, cent_user, cent_pass, meta=fetch_meta)
     users, skipped = scrape_all_users(session, first_page_html)
 
     if len(users) < MIN_USERS_SAFETY:
+        print(describe_users_html(first_page_html, fetch_meta), file=sys.stderr)
         print(
             f"SAFETY ABORT: Parsed only {len(users)} active users (minimum required: {MIN_USERS_SAFETY}, skipped: {skipped}). "
             "Cloudflare KV was NOT modified.",
